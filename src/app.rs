@@ -16,6 +16,9 @@ use stateforge::history::{
     list_snapshots, load_session, load_snapshot, maybe_record_periodic_snapshot, now_unix_secs,
     record_snapshot, save_session,
 };
+use stateforge::params::{
+    apply_companion_m_files_for_slx, apply_params_to_chart, parse_matlab_params_file,
+};
 use stateforge::settings::{
     AppSettings, CustomKeymap, DefaultCodeLang, KeymapPreset, ShortcutAction, ThemeMode,
     canonicalize_binding, display_keystroke, primary_mod_label,
@@ -67,6 +70,7 @@ actions!(
         ClearRecentFiles,
         NoRecentFiles,
         ImportSlx,
+        ImportParams,
         ExportSlx,
         ExportScxml,
         ExportSvg,
@@ -186,6 +190,7 @@ pub fn build_app_menus(recent_files: &[String]) -> Vec<Menu> {
         MenuItem::action("Version History...", OpenVersionHistory),
         MenuItem::separator(),
         MenuItem::action("Import Simulink .slx...", ImportSlx),
+        MenuItem::action("Import Parameters (.m)...", ImportParams),
         MenuItem::action("Export Simulink .slx...", ExportSlx),
         MenuItem::action("Export SCXML...", ExportScxml),
         MenuItem::action("Export SVG Diagram...", ExportSvg),
@@ -1664,8 +1669,18 @@ impl StateForgeApp {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |app, cx| {
                         match import_slx_file(&path) {
-                            Ok(chart) => {
-                                let status = format!("Imported {}", path.display());
+                            Ok(mut chart) => {
+                                let param_report = apply_companion_m_files_for_slx(&path, &mut chart);
+                                let status = if param_report.updated > 0 {
+                                    format!(
+                                        "Imported {} (+{} params from {})",
+                                        path.display(),
+                                        param_report.updated,
+                                        param_report.source_files.join(", ")
+                                    )
+                                } else {
+                                    format!("Imported {}", path.display())
+                                };
                                 app.open_chart_in_tab(chart, None, status, cx);
                             }
                             Err(e) => {
@@ -1673,6 +1688,57 @@ impl StateForgeApp {
                                 cx.notify();
                             }
                         }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn prompt_import_params(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import MATLAB Parameter Script (.m)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |app, cx| {
+                        match parse_matlab_params_file(&path) {
+                            Ok(params) if params.is_empty() => {
+                                app.status_banner = Some(format!(
+                                    "No scalar parameters found in {}",
+                                    path.display()
+                                ));
+                            }
+                            Ok(params) => {
+                                app.push_undo();
+                                let label = path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(String::from);
+                                let report = apply_params_to_chart(
+                                    &mut app.chart,
+                                    &params,
+                                    true,
+                                    label,
+                                );
+                                app.on_chart_mutated();
+                                app.sync_inspector_inputs(cx);
+                                app.status_banner = Some(format!(
+                                    "Imported {} ({} updated, {} added)",
+                                    path.display(),
+                                    report.updated,
+                                    report.added
+                                ));
+                            }
+                            Err(e) => {
+                                app.status_banner = Some(e);
+                            }
+                        }
+                        cx.notify();
                     });
                 }
             }
@@ -4534,6 +4600,7 @@ impl StateForgeApp {
                     WindowMenuItem::Action("Version History...", String::new(), 35),
                     WindowMenuItem::Separator,
                     WindowMenuItem::Action("Import Simulink .slx...", String::new(), 4),
+                    WindowMenuItem::Action("Import Parameters (.m)...", String::new(), 37),
                     WindowMenuItem::Action("Export Simulink .slx...", String::new(), 27),
                     WindowMenuItem::Action("Export SCXML...", String::new(), 28),
                     WindowMenuItem::Action("Export SVG Diagram...", String::new(), 5),
@@ -4976,6 +5043,7 @@ impl StateForgeApp {
                                             OnboardingState::open_with(&this.settings);
                                         cx.notify();
                                     }
+                                    37 => this.prompt_import_params(cx),
                                     _ => {}
                                 }
                             }))
@@ -6847,6 +6915,9 @@ impl Render for StateForgeApp {
             .on_action(cx.listener(|this, _: &ImportSlx, _, cx| {
                 this.prompt_import_slx(cx);
             }))
+            .on_action(cx.listener(|this, _: &ImportParams, _, cx| {
+                this.prompt_import_params(cx);
+            }))
             .on_action(cx.listener(|this, _: &ExportSlx, _, cx| {
                 this.prompt_export_slx(cx);
             }))
@@ -7194,6 +7265,29 @@ mod tests {
         assert!(view_items.iter().any(|item| matches!(
             item,
             WindowMenuItem::Action("Welcome & Setup Guide...", _, 36)
+        )));
+    }
+
+    #[test]
+    fn file_menus_include_import_params() {
+        let menus = build_app_menus(&[]);
+        let file_menu = menus
+            .iter()
+            .find(|m| m.name == "File")
+            .expect("File menu exists");
+        assert!(file_menu.items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action { name, .. } if name.as_ref() == "Import Parameters (.m)..."
+        )));
+
+        let defs = StateForgeApp::window_menu_defs();
+        let (_, file_items) = defs
+            .iter()
+            .find(|(name, _)| *name == "File")
+            .expect("File menu exists");
+        assert!(file_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Action("Import Parameters (.m)...", _, 37)
         )));
     }
 }

@@ -5,6 +5,7 @@ pub mod harness;
 pub mod history;
 pub mod lang;
 pub mod model;
+pub mod params;
 pub mod presets;
 pub mod settings;
 pub mod sim;
