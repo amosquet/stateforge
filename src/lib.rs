@@ -2,6 +2,7 @@ pub mod codegen;
 pub mod diagnostics;
 pub mod export;
 pub mod harness;
+pub mod history;
 pub mod lang;
 pub mod model;
 pub mod presets;

@@ -4,26 +4,25 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SETTINGS_PATH: &str = "stateforge_settings.json";
 
-pub fn default_settings_path() -> PathBuf {
+pub fn default_config_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     if let Ok(home) = std::env::var("HOME") {
-        let dir = PathBuf::from(home)
+        return PathBuf::from(home)
             .join("Library")
             .join("Application Support")
             .join("stateforge");
-        return dir.join("settings.json");
     }
 
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
             if !appdata.trim().is_empty() {
-                return PathBuf::from(appdata).join("stateforge").join("settings.json");
+                return PathBuf::from(appdata).join("stateforge");
             }
         }
         if let Ok(profile) = std::env::var("USERPROFILE") {
             if !profile.trim().is_empty() {
-                return PathBuf::from(profile).join(".stateforge").join("settings.json");
+                return PathBuf::from(profile).join(".stateforge");
             }
         }
     }
@@ -32,20 +31,26 @@ pub fn default_settings_path() -> PathBuf {
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg).join("stateforge").join("settings.json");
+                return PathBuf::from(xdg).join("stateforge");
             }
         }
         if let Ok(home) = std::env::var("HOME") {
             if !home.trim().is_empty() {
-                return PathBuf::from(home)
-                    .join(".config")
-                    .join("stateforge")
-                    .join("settings.json");
+                return PathBuf::from(home).join(".config").join("stateforge");
             }
         }
     }
 
-    PathBuf::from(DEFAULT_SETTINGS_PATH)
+    PathBuf::from(".stateforge")
+}
+
+pub fn default_settings_path() -> PathBuf {
+    let dir = default_config_dir();
+    if dir == Path::new(".stateforge") {
+        PathBuf::from(DEFAULT_SETTINGS_PATH)
+    } else {
+        dir.join("settings.json")
+    }
 }
 
 pub fn primary_mod_label() -> &'static str {
@@ -257,6 +262,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_auto_snapshot_mins() -> u32 {
+    5
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -277,6 +286,10 @@ pub struct AppSettings {
     pub max_event_broadcasts: usize,
     pub max_trace_entries: usize,
     pub max_scope_samples: usize,
+    #[serde(default = "default_true")]
+    pub autosave_enabled: bool,
+    #[serde(default = "default_auto_snapshot_mins")]
+    pub auto_snapshot_interval_mins: u32,
     pub auto_reset_on_edit: bool,
     pub default_code_lang: DefaultCodeLang,
     pub export_dir: String,
@@ -301,6 +314,8 @@ impl Default for AppSettings {
             max_event_broadcasts: 8,
             max_trace_entries: 500,
             max_scope_samples: 400,
+            autosave_enabled: true,
+            auto_snapshot_interval_mins: 5,
             auto_reset_on_edit: false,
             default_code_lang: DefaultCodeLang::C99,
             export_dir: "generated".to_string(),

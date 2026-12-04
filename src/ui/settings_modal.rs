@@ -51,6 +51,8 @@ pub trait SettingsActions: Sized + 'static {
     fn set_max_trace(&mut self, max: usize, cx: &mut Context<Self>);
     fn set_max_scope(&mut self, max: usize, cx: &mut Context<Self>);
     fn toggle_auto_reset(&mut self, cx: &mut Context<Self>);
+    fn toggle_autosave(&mut self, cx: &mut Context<Self>);
+    fn set_auto_snapshot_interval(&mut self, mins: u32, cx: &mut Context<Self>);
     fn set_default_code_lang(&mut self, lang: DefaultCodeLang, cx: &mut Context<Self>);
     fn reset_settings_defaults(&mut self, cx: &mut Context<Self>);
     fn export_settings_json(&mut self, cx: &mut Context<Self>);
@@ -493,10 +495,40 @@ fn render_files_pane<V: SettingsActions>(
             ),
         );
 
+    let autosave_ctrl = div().child(
+        toggle_btn("set-autosave", settings.autosave_enabled, p)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_autosave(cx))),
+    );
+
+    let mut snap_interval_ctrl = div().flex().items_center().gap_1();
+    for (idx, &(mins, label)) in [(0_u32, "Off"), (2, "2m"), (5, "5m"), (15, "15m")]
+        .iter()
+        .enumerate()
+    {
+        let active = settings.auto_snapshot_interval_mins == mins;
+        snap_interval_ctrl = snap_interval_ctrl.child(
+            seg_btn(("set-auto-snap", idx), label, active, p)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_auto_snapshot_interval(mins, cx))),
+        );
+    }
+
     div()
         .flex()
         .flex_col()
         .gap_3()
+        .child(section_heading("Session & Autosave", p))
+        .child(setting_row(
+            "Autosave & Crash Recovery",
+            "Automatically save open tabs and unsaved edits in the background",
+            autosave_ctrl,
+            p,
+        ))
+        .child(setting_row(
+            "Periodic Auto-Snapshots",
+            "Minimum interval between automatic version history checkpoints while editing",
+            snap_interval_ctrl,
+            p,
+        ))
         .child(section_heading("Code Generation & Paths", p))
         .child(setting_row(
             "Default Code Gen Language",

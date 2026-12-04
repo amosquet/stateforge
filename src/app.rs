@@ -11,6 +11,11 @@ use gpui::{
 };
 use stateforge::export::{export_mermaid, export_scxml, export_slx_file, export_svg, import_slx_file};
 use stateforge::harness::{ScenarioReport, run_all_scenarios, run_scenario};
+use stateforge::history::{
+    SESSION_VERSION, SavedTabState, SessionState, SnapshotEntry, format_snapshot_time,
+    list_snapshots, load_session, load_snapshot, maybe_record_periodic_snapshot, now_unix_secs,
+    record_snapshot, save_session,
+};
 use stateforge::settings::{
     AppSettings, CustomKeymap, DefaultCodeLang, KeymapPreset, ShortcutAction, ThemeMode,
     canonicalize_binding, display_keystroke, primary_mod_label,
@@ -52,6 +57,8 @@ actions!(
         NewBlankChart,
         SaveChart,
         SaveAsChart,
+        SaveSnapshot,
+        OpenVersionHistory,
         LoadChart,
         ClearRecentFiles,
         NoRecentFiles,
@@ -170,6 +177,8 @@ pub fn build_app_menus(recent_files: &[String]) -> Vec<Menu> {
         }),
         MenuItem::action("Save Chart", SaveChart),
         MenuItem::action("Save Chart As...", SaveAsChart),
+        MenuItem::action("Save Snapshot", SaveSnapshot),
+        MenuItem::action("Version History...", OpenVersionHistory),
         MenuItem::separator(),
         MenuItem::action("Import Simulink .slx...", ImportSlx),
         MenuItem::action("Export Simulink .slx...", ExportSlx),
@@ -368,6 +377,10 @@ pub struct StateForgeApp {
     inline_input: Entity<TextInput>,
     find_open: bool,
     find_input: Entity<TextInput>,
+    history_open: bool,
+    history_entries: Vec<SnapshotEntry>,
+    autosave_dirty: bool,
+    autosave_task: Option<Task<()>>,
     pending_focus_canvas: bool,
     pending_focus_find: bool,
 }
@@ -401,10 +414,136 @@ impl StateForgeApp {
         })
         .detach();
 
-        let chart = Chart::blank();
-        let mut sim = SimState::default();
-        sim.apply_settings(&settings);
-        sim.init(&chart);
+        let weak_self = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = weak_self.update(cx, |this, _cx| {
+                this.persist_session_now(true);
+            });
+            true
+        });
+
+        let (
+            docs,
+            active_doc_idx,
+            next_doc_id,
+            current_file_path,
+            chart,
+            sim,
+            canvas,
+            chart_rev,
+            saved_chart_rev,
+            status_banner,
+        ) = if let Some(session) = load_session() {
+            let mut slots = Vec::with_capacity(session.tabs.len());
+            let mut active_doc: Option<ChartDocument> = None;
+            let active_idx = session.active_tab_idx.min(session.tabs.len() - 1);
+            let mut any_recovered_dirty = false;
+
+            for (idx, saved) in session.tabs.into_iter().enumerate() {
+                let file_path = saved.file_path.map(PathBuf::from);
+                let mut tab_chart = if !saved.dirty {
+                    if let Some(ref p) = file_path {
+                        std::fs::read_to_string(p)
+                            .ok()
+                            .and_then(|raw| serde_json::from_str::<Chart>(&raw).ok())
+                            .map(|mut c| {
+                                c.sanitize_loaded();
+                                c
+                            })
+                            .unwrap_or(saved.chart)
+                    } else {
+                        saved.chart
+                    }
+                } else {
+                    any_recovered_dirty = true;
+                    saved.chart
+                };
+                tab_chart.sanitize_loaded();
+
+                let mut tab_sim = SimState::default();
+                tab_sim.apply_settings(&settings);
+                tab_sim.init(&tab_chart);
+
+                let mut tab_canvas = CanvasController::default();
+                tab_canvas.snap_to_grid = settings.snap_to_grid;
+                tab_canvas.pan = saved.pan;
+                tab_canvas.zoom = saved.zoom;
+
+                let rev = if saved.dirty { 2 } else { 1 };
+                let selected_tt = tab_chart.truth_tables.first().map(|t| t.id);
+                let selected_scenario = tab_chart.scenarios.first().map(|s| s.id);
+                let doc = ChartDocument {
+                    chart: tab_chart,
+                    sim: tab_sim,
+                    canvas: tab_canvas,
+                    undo_stack: Vec::new(),
+                    redo_stack: Vec::new(),
+                    chart_rev: rev,
+                    saved_chart_rev: 1,
+                    file_path,
+                    selected_tt,
+                    selected_scenario,
+                    scenario_reports: HashMap::new(),
+                    active_tab: WorkspaceTab::Chart,
+                    hidden_signals: HashSet::new(),
+                };
+                let slot_id = (idx + 1) as u64;
+                if idx == active_idx {
+                    active_doc = Some(doc);
+                    slots.push(ChartDocSlot {
+                        id: slot_id,
+                        inactive: None,
+                    });
+                } else {
+                    slots.push(ChartDocSlot {
+                        id: slot_id,
+                        inactive: Some(Box::new(doc)),
+                    });
+                }
+            }
+
+            let active = active_doc.unwrap();
+            let next_id = (slots.len() + 1) as u64;
+            let banner = if !session.clean_shutdown && any_recovered_dirty {
+                Some("Recovered unsaved workspace from previous session".to_string())
+            } else {
+                None
+            };
+            (
+                slots,
+                active_idx,
+                next_id,
+                active.file_path,
+                active.chart,
+                active.sim,
+                active.canvas,
+                active.chart_rev,
+                active.saved_chart_rev,
+                banner,
+            )
+        } else {
+            let chart = Chart::blank();
+            let mut sim = SimState::default();
+            sim.apply_settings(&settings);
+            sim.init(&chart);
+            let mut canvas = CanvasController::default();
+            canvas.snap_to_grid = settings.snap_to_grid;
+            (
+                vec![ChartDocSlot {
+                    id: 1,
+                    inactive: None,
+                }],
+                0,
+                2,
+                None,
+                chart,
+                sim,
+                canvas,
+                1,
+                1,
+                None,
+            )
+        };
         let diagnostics = analyze_chart(&chart);
 
         let state_name = cx.new(|cx| TextInput::new(cx, "State name", false, false));
@@ -637,8 +776,6 @@ impl StateForgeApp {
         })
         .detach();
 
-        let mut canvas = CanvasController::default();
-        canvas.snap_to_grid = settings.snap_to_grid;
         let code_lang = match settings.default_code_lang {
             DefaultCodeLang::C99 => CodeLang::C99,
             DefaultCodeLang::Rust => CodeLang::Rust,
@@ -650,14 +787,11 @@ impl StateForgeApp {
             CodeLang::Rust => crate::codegen::generate_rust(&chart),
         };
 
-        Self {
-            docs: vec![ChartDocSlot {
-                id: 1,
-                inactive: None,
-            }],
-            active_doc_idx: 0,
-            next_doc_id: 2,
-            current_file_path: None,
+        let app = Self {
+            docs,
+            active_doc_idx,
+            next_doc_id,
+            current_file_path,
             chart,
             sim,
             settings,
@@ -677,10 +811,10 @@ impl StateForgeApp {
             sim_task: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            chart_rev: 1,
-            saved_chart_rev: 1,
+            chart_rev,
+            saved_chart_rev,
             pending_close_tab: None,
-            cached_code: (1, code_lang, initial_code),
+            cached_code: (chart_rev, code_lang, initial_code),
             clipboard: ChartClipboard::default(),
             diagnostics,
             selected_tt,
@@ -707,7 +841,7 @@ impl StateForgeApp {
                 assert_expr,
             },
             code_lang,
-            status_banner: None,
+            status_banner,
             hidden_signals: HashSet::new(),
             inputs: InspectorInputs {
                 state_name,
@@ -724,9 +858,15 @@ impl StateForgeApp {
             inline_input,
             find_open: false,
             find_input,
+            history_open: false,
+            history_entries: Vec::new(),
+            autosave_dirty: false,
+            autosave_task: None,
             pending_focus_canvas: false,
             pending_focus_find: false,
-        }
+        };
+        app.persist_session_now(false);
+        app
     }
 
     fn active_tt_id(&self) -> Option<TruthTableId> {
@@ -761,10 +901,177 @@ impl StateForgeApp {
     fn on_chart_mutated(&mut self) {
         self.chart_rev += 1;
         self.pending_close_tab = None;
+        self.autosave_dirty = true;
         self.refresh_diagnostics();
         if self.settings.auto_reset_on_edit {
             self.stop_sim();
             self.sim.init(&self.chart);
+        }
+    }
+
+    fn build_session_state(&self, clean_shutdown: bool) -> SessionState {
+        let mut tabs = Vec::with_capacity(self.docs.len());
+        for (idx, slot) in self.docs.iter().enumerate() {
+            if idx == self.active_doc_idx {
+                tabs.push(SavedTabState {
+                    chart: self.chart.clone(),
+                    file_path: self
+                        .current_file_path
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
+                    dirty: self.chart_rev != self.saved_chart_rev,
+                    pan: self.canvas.pan,
+                    zoom: self.canvas.zoom,
+                });
+            } else if let Some(doc) = slot.inactive.as_deref() {
+                tabs.push(SavedTabState {
+                    chart: doc.chart.clone(),
+                    file_path: doc.file_path.as_ref().map(|p| p.display().to_string()),
+                    dirty: doc.chart_rev != doc.saved_chart_rev,
+                    pan: doc.canvas.pan,
+                    zoom: doc.canvas.zoom,
+                });
+            }
+        }
+        SessionState {
+            version: SESSION_VERSION,
+            saved_at_unix: now_unix_secs(),
+            clean_shutdown,
+            active_tab_idx: self.active_doc_idx.min(tabs.len().saturating_sub(1)),
+            tabs,
+        }
+    }
+
+    fn persist_session_now(&self, clean_shutdown: bool) {
+        if !clean_shutdown && !self.settings.autosave_enabled {
+            return;
+        }
+        let session = self.build_session_state(clean_shutdown);
+        let _ = save_session(&session);
+    }
+
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.autosave_enabled {
+            self.autosave_task = None;
+            return;
+        }
+        self.autosave_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.persist_session_now(false);
+                if app.settings.autosave_enabled && app.settings.auto_snapshot_interval_mins > 0 {
+                    let interval_secs = u64::from(app.settings.auto_snapshot_interval_mins) * 60;
+                    if let Ok(Some(_)) = maybe_record_periodic_snapshot(
+                        app.current_file_path.as_deref(),
+                        &app.chart,
+                        interval_secs,
+                    ) {
+                        if app.history_open {
+                            app.refresh_history_entries();
+                            cx.notify();
+                        }
+                    }
+                }
+                app.autosave_task = None;
+            });
+        }));
+    }
+
+    fn refresh_history_entries(&mut self) {
+        self.history_entries =
+            list_snapshots(self.current_file_path.as_deref(), &self.chart.name);
+    }
+
+    fn open_version_history(&mut self, cx: &mut Context<Self>) {
+        self.refresh_history_entries();
+        self.history_open = true;
+        self.find_open = false;
+        cx.notify();
+    }
+
+    fn save_manual_snapshot(&mut self, cx: &mut Context<Self>) {
+        match record_snapshot(
+            self.current_file_path.as_deref(),
+            &self.chart,
+            "Manual snapshot",
+            true,
+        ) {
+            Ok(_) => {
+                self.refresh_history_entries();
+                self.status_banner = Some(format!("Saved snapshot of '{}'", self.chart.name));
+            }
+            Err(e) => {
+                self.status_banner = Some(format!("Snapshot failed: {}", e));
+            }
+        }
+        cx.notify();
+    }
+
+    fn restore_snapshot(&mut self, snapshot_id: &str, cx: &mut Context<Self>) {
+        match load_snapshot(
+            self.current_file_path.as_deref(),
+            &self.chart.name,
+            snapshot_id,
+        ) {
+            Ok(snap) => {
+                let _ = record_snapshot(
+                    self.current_file_path.as_deref(),
+                    &self.chart,
+                    "Before restore",
+                    false,
+                );
+                self.stop_sim();
+                self.push_undo();
+                self.chart = snap.chart;
+                self.canvas.selection = Selection::None;
+                self.canvas.multi_selected.clear();
+                self.canvas.view_root = None;
+                self.selected_tt = self.chart.truth_tables.first().map(|t| t.id);
+                self.selected_scenario = self.chart.scenarios.first().map(|s| s.id);
+                self.scenario_reports.clear();
+                self.sim.init(&self.chart);
+                self.canvas.fit_to_chart(&self.chart);
+                self.sync_inspector_inputs(cx);
+                self.sync_tt_inputs(cx);
+                self.on_chart_mutated();
+                self.persist_session_now(false);
+                self.refresh_history_entries();
+                self.history_open = false;
+                self.status_banner = Some(format!(
+                    "Restored snapshot ({}) — Ctrl+Z to undo",
+                    snap.meta.reason
+                ));
+            }
+            Err(e) => {
+                self.status_banner = Some(format!("Restore failed: {}", e));
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_snapshot_in_tab(&mut self, snapshot_id: &str, cx: &mut Context<Self>) {
+        match load_snapshot(
+            self.current_file_path.as_deref(),
+            &self.chart.name,
+            snapshot_id,
+        ) {
+            Ok(snap) => {
+                let mut chart = snap.chart;
+                chart.name = format!("{}_snapshot", chart.name);
+                self.history_open = false;
+                self.open_chart_in_tab(
+                    chart,
+                    None,
+                    format!("Opened snapshot ({}) in new tab", snap.meta.reason),
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.status_banner = Some(format!("Open snapshot failed: {}", e));
+                cx.notify();
+            }
         }
     }
 
@@ -923,6 +1230,10 @@ impl StateForgeApp {
         if let Some(doc) = self.docs[idx].inactive.take() {
             self.install_doc(*doc, cx);
         }
+        if self.history_open {
+            self.refresh_history_entries();
+        }
+        self.persist_session_now(false);
         cx.notify();
     }
 
@@ -969,6 +1280,7 @@ impl StateForgeApp {
             self.install_doc(doc, cx);
         }
         self.status_banner = Some(status);
+        self.persist_session_now(false);
         cx.notify();
     }
 
@@ -995,6 +1307,7 @@ impl StateForgeApp {
             let doc = self.make_fresh_document(Chart::blank(), None);
             self.install_doc(doc, cx);
             self.status_banner = Some("Reset to blank chart".to_string());
+            self.persist_session_now(false);
             cx.notify();
             return;
         }
@@ -1016,6 +1329,7 @@ impl StateForgeApp {
                 self.active_doc_idx -= 1;
             }
         }
+        self.persist_session_now(false);
         cx.notify();
     }
 
@@ -1184,6 +1498,7 @@ impl StateForgeApp {
         self.active_doc_idx = self.docs.len() - 1;
         self.install_doc(doc, cx);
         self.status_banner = Some(format!("Created new tab '{}'", self.chart.name));
+        self.persist_session_now(false);
         cx.notify();
     }
 
@@ -1213,6 +1528,11 @@ impl StateForgeApp {
                     self.sync_system_menus(cx);
                     self.saved_chart_rev = self.chart_rev;
                     self.pending_close_tab = None;
+                    let _ = record_snapshot(Some(&path), &self.chart, "Saved", false);
+                    if self.history_open {
+                        self.refresh_history_entries();
+                    }
+                    self.persist_session_now(false);
                     self.status_banner = Some(format!("Saved {}", path.display()));
                 }
             }
@@ -2934,6 +3254,24 @@ impl SettingsActions for SettingsWindow {
         });
     }
 
+    fn toggle_autosave(&mut self, cx: &mut Context<Self>) {
+        self.update_app_settings(cx, |app| {
+            app.settings.autosave_enabled = !app.settings.autosave_enabled;
+            if app.settings.autosave_enabled {
+                app.persist_session_now(false);
+            } else {
+                app.autosave_task = None;
+                app.autosave_dirty = false;
+            }
+        });
+    }
+
+    fn set_auto_snapshot_interval(&mut self, mins: u32, cx: &mut Context<Self>) {
+        self.update_app_settings(cx, |app| {
+            app.settings.auto_snapshot_interval_mins = mins;
+        });
+    }
+
     fn set_default_code_lang(&mut self, lang: DefaultCodeLang, cx: &mut Context<Self>) {
         self.update_app_settings(cx, |app| {
             app.settings.default_code_lang = lang;
@@ -4036,6 +4374,8 @@ impl StateForgeApp {
                     WindowMenuItem::Submenu("Examples", "Examples"),
                     WindowMenuItem::Action("Save Chart", format!("{}+S", m), 2),
                     WindowMenuItem::Action("Save Chart As...", format!("Shift+{}+S", m), 3),
+                    WindowMenuItem::Action("Save Snapshot", String::new(), 34),
+                    WindowMenuItem::Action("Version History...", String::new(), 35),
                     WindowMenuItem::Separator,
                     WindowMenuItem::Action("Import Simulink .slx...", String::new(), 4),
                     WindowMenuItem::Action("Export Simulink .slx...", String::new(), 27),
@@ -4471,6 +4811,8 @@ impl StateForgeApp {
                                         this.right_pane_open = !this.right_pane_open;
                                         cx.notify();
                                     }
+                                    34 => this.save_manual_snapshot(cx),
+                                    35 => this.open_version_history(cx),
                                     _ => {}
                                 }
                             }))
@@ -4521,6 +4863,10 @@ fn render_collapsed_side_rail(
 
 impl Render for StateForgeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.autosave_dirty {
+            self.autosave_dirty = false;
+            self.schedule_autosave(cx);
+        }
         if self.pending_focus_canvas {
             self.pending_focus_canvas = false;
             window.focus(&self.canvas_focus);
@@ -5436,6 +5782,215 @@ impl Render for StateForgeApp {
                 .child(results_col)
         });
 
+        let history_overlay_el = self.history_open.then(|| {
+            let now = now_unix_secs();
+            let mut list_col = div()
+                .id("history-entries-scroll")
+                .flex()
+                .flex_col()
+                .max_h(px(340.0))
+                .overflow_y_scroll()
+                .gap_1();
+
+            if self.history_entries.is_empty() {
+                list_col = list_col.child(
+                    div()
+                        .px_3()
+                        .py_4()
+                        .text_xs()
+                        .text_color(theme::c(p.text_muted))
+                        .child("No snapshots yet for this chart. Save the chart or click \"Save Snapshot\" to record a revision."),
+                );
+            } else {
+                for (hi, entry) in self.history_entries.iter().enumerate() {
+                    let snap_id_open = entry.id.clone();
+                    let snap_id_restore = entry.id.clone();
+                    let time_str = format_snapshot_time(entry.timestamp_unix, now);
+                    let stats = format!(
+                        "{} states · {} transitions",
+                        entry.state_count, entry.transition_count
+                    );
+                    list_col = list_col.child(
+                        div()
+                            .id(("history-entry", hi))
+                            .px_2()
+                            .py(px(6.0))
+                            .rounded_md()
+                            .bg(theme::c(p.bg_elevated))
+                            .border_1()
+                            .border_color(theme::c(p.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .text_xs()
+                                                    .bg(theme::hsla_alpha(p.accent_blue, 0.16))
+                                                    .text_color(theme::c(p.accent_blue))
+                                                    .child(entry.reason.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::c(p.text_primary))
+                                                    .child(time_str),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::c(p.text_muted))
+                                            .child(stats),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(("history-open-tab", hi))
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(theme::c(p.bg_panel))
+                                            .border_1()
+                                            .border_color(theme::c(p.border_subtle))
+                                            .text_color(theme::c(p.text_primary))
+                                            .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.18)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_snapshot_in_tab(&snap_id_open, cx);
+                                            }))
+                                            .child("Open in Tab"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("history-restore", hi))
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .bg(theme::hsla_alpha(p.accent_blue, 0.20))
+                                            .border_1()
+                                            .border_color(theme::c(p.accent_blue))
+                                            .text_color(theme::c(p.accent_blue))
+                                            .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.32)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.restore_snapshot(&snap_id_restore, cx);
+                                            }))
+                                            .child("Restore"),
+                                    ),
+                            ),
+                    );
+                }
+            }
+
+            div()
+                .id("sf-history-overlay")
+                .occlude()
+                .absolute()
+                .top(px(64.0))
+                .left(px(140.0))
+                .w(px(520.0))
+                .p_3()
+                .rounded_md()
+                .bg(theme::c(p.bg_panel))
+                .border_1()
+                .border_color(theme::c(p.border_strong))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.history_open = false;
+                        window.focus(&this.canvas_focus);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(theme::c(p.border_subtle))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::c(p.text_primary))
+                                .child(format!("Version History — {}", self.chart.name)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("btn-save-snapshot")
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .bg(theme::hsla_alpha(p.accent_blue, 0.16))
+                                        .border_1()
+                                        .border_color(theme::c(p.accent_blue))
+                                        .text_color(theme::c(p.accent_blue))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_manual_snapshot(cx);
+                                        }))
+                                        .child("+ Save Snapshot"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-close-history")
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(theme::c(p.text_muted))
+                                        .hover(|s| {
+                                            s.bg(theme::c(p.bg_elevated))
+                                                .text_color(theme::c(p.text_primary))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.history_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                )
+                .child(list_col)
+        });
+
         let left_pane = if self.left_pane_open {
             left_palette.into_any_element()
         } else {
@@ -5951,11 +6506,21 @@ impl Render for StateForgeApp {
             .on_action(cx.listener(|this, _: &NewBlankChart, _, cx| {
                 this.new_blank_chart(cx);
             }))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
+                this.persist_session_now(true);
+                cx.quit();
+            }))
             .on_action(cx.listener(|this, _: &SaveChart, _, cx| {
                 this.save_chart_json(cx);
             }))
             .on_action(cx.listener(|this, _: &SaveAsChart, _, cx| {
                 this.prompt_save_as(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveSnapshot, _, cx| {
+                this.save_manual_snapshot(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenVersionHistory, _, cx| {
+                this.open_version_history(cx);
             }))
             .on_action(cx.listener(|this, _: &LoadChart, _, cx| {
                 this.prompt_open_chart(cx);
@@ -6086,6 +6651,7 @@ impl Render for StateForgeApp {
                     .child(inspector),
             )
             .children(find_overlay_el)
+            .children(history_overlay_el)
             .children(open_menu_overlay)
     }
 }
@@ -6257,6 +6823,37 @@ mod tests {
         assert!(file_items.iter().any(|item| matches!(
             item,
             WindowMenuItem::Submenu("Examples", "Examples")
+        )));
+    }
+
+    #[test]
+    fn file_menus_include_version_history_and_snapshot() {
+        let menus = build_app_menus(&[]);
+        let file_menu = menus
+            .iter()
+            .find(|m| m.name == "File")
+            .expect("File menu exists");
+        assert!(file_menu.items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action { name, .. } if name.as_ref() == "Save Snapshot"
+        )));
+        assert!(file_menu.items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action { name, .. } if name.as_ref() == "Version History..."
+        )));
+
+        let defs = StateForgeApp::window_menu_defs();
+        let (_, file_items) = defs
+            .iter()
+            .find(|(name, _)| *name == "File")
+            .expect("File menu exists");
+        assert!(file_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Action("Save Snapshot", _, 34)
+        )));
+        assert!(file_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Action("Version History...", _, 35)
         )));
     }
 }

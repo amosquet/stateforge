@@ -2,7 +2,7 @@
   "name": "Untitled_Chart",
   "description": "Blank StateForge chart",
   "decomposition": "Exclusive",
-  "next_id": 2,
+  "next_id": 3,
   "states": [
     {
       "id": 1,
@@ -16,6 +16,23 @@
       },
       "decomposition": "Exclusive",
       "execution_order": 1,
+      "actions_text": "",
+      "breakpoint": false,
+      "exit_breakpoint": false,
+      "is_subchart": false
+    },
+    {
+      "id": 2,
+      "name": "State_2",
+      "parent": null,
+      "rect": {
+        "x": 460.0,
+        "y": 120.0,
+        "w": 180.0,
+        "h": 110.0
+      },
+      "decomposition": "Exclusive",
+      "execution_order": 2,
       "actions_text": "",
       "breakpoint": false,
       "exit_breakpoint": false,
