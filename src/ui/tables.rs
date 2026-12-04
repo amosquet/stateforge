@@ -5,6 +5,7 @@ use crate::sim::SimState;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme;
 
+#[derive(Clone)]
 pub struct TruthTableInputs {
     pub selected_cond: Option<usize>,
     pub selected_action: Option<usize>,

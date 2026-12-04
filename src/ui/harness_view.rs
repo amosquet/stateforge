@@ -7,6 +7,7 @@ use crate::model::Chart;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme;
 
+#[derive(Clone)]
 pub struct HarnessInputs {
     pub scenario_name: Entity<TextInput>,
     pub step_tick: Entity<TextInput>,

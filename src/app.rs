@@ -273,7 +273,7 @@ enum InlineEditTarget {
     TransitionLabel(TransitionId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkspaceTab {
     Chart,
     TransitionTable,
@@ -281,6 +281,19 @@ pub enum WorkspaceTab {
     TestHarness,
     CodeGen,
     Scope,
+}
+
+impl WorkspaceTab {
+    fn title(self) -> &'static str {
+        match self {
+            WorkspaceTab::Chart => "Chart",
+            WorkspaceTab::TransitionTable => "Transition Table",
+            WorkspaceTab::TruthTables => "Truth Tables",
+            WorkspaceTab::TestHarness => "Test Harness",
+            WorkspaceTab::CodeGen => "Code Gen",
+            WorkspaceTab::Scope => "Scope",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,6 +368,7 @@ pub struct StateForgeApp {
     sim: SimState,
     settings: AppSettings,
     settings_window: Option<gpui::WindowHandle<SettingsWindow>>,
+    popout_windows: HashMap<WorkspaceTab, gpui::WindowHandle<PopoutViewWindow>>,
     open_menu: Option<&'static str>,
     open_submenu: Option<&'static str>,
     canvas: CanvasController,
@@ -815,6 +829,7 @@ impl StateForgeApp {
             sim,
             settings,
             settings_window: None,
+            popout_windows: HashMap::new(),
             open_menu: None,
             open_submenu: None,
             canvas,
@@ -3102,6 +3117,459 @@ impl StateForgeApp {
         })
         .detach();
     }
+
+    fn popout_workspace_tab(&mut self, tab: WorkspaceTab, cx: &mut Context<Self>) {
+        if tab == WorkspaceTab::Chart {
+            return;
+        }
+        if self.inline_edit.is_some() {
+            self.commit_inline_edit(cx);
+        }
+        if self.active_tab == tab {
+            self.active_tab = WorkspaceTab::Chart;
+        }
+        let existing = self.popout_windows.get(&tab).copied();
+        let app_entity = cx.entity();
+        let title = format!("StateForge — {}", tab.title());
+        cx.spawn(async move |this, cx| {
+            if let Some(handle) = existing {
+                if handle.update(cx, |_, win, _| win.activate_window()).is_ok() {
+                    return;
+                }
+                let _ = this.update(cx, |app, cx| {
+                    app.popout_windows.remove(&tab);
+                    cx.notify();
+                });
+            }
+            let Ok(bounds) = cx.update(|cx| {
+                gpui::Bounds::centered(None, gpui::size(px(980.0), px(680.0)), cx)
+            }) else {
+                return;
+            };
+            if let Ok(handle) = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some(title.into()),
+                        ..Default::default()
+                    }),
+                    focus: true,
+                    is_movable: true,
+                    is_resizable: true,
+                    window_min_size: Some(gpui::size(px(640.0), px(420.0))),
+                    ..Default::default()
+                },
+                move |window, cx| cx.new(|cx| PopoutViewWindow::new(app_entity, tab, window, cx)),
+            ) {
+                let _ = this.update(cx, |app, cx| {
+                    app.popout_windows.insert(tab, handle);
+                    if app.active_tab == tab {
+                        app.active_tab = WorkspaceTab::Chart;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+struct PopoutViewWindow {
+    app: gpui::WeakEntity<StateForgeApp>,
+    tab: WorkspaceTab,
+    focus_handle: FocusHandle,
+}
+
+impl gpui::Focusable for PopoutViewWindow {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl PopoutViewWindow {
+    fn new(
+        app_entity: gpui::Entity<StateForgeApp>,
+        tab: WorkspaceTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
+        let weak_app = app_entity.downgrade();
+        let weak_close = weak_app.clone();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = weak_close.update(cx, |app, cx| {
+                app.popout_windows.remove(&tab);
+                cx.notify();
+            });
+            true
+        });
+
+        cx.observe(&app_entity, |_this, _app, cx| {
+            cx.notify();
+        })
+        .detach();
+
+        cx.observe_window_appearance(window, |_this, window, cx| {
+            theme::set_system_appearance(window.appearance());
+            cx.notify();
+        })
+        .detach();
+
+        Self {
+            app: weak_app,
+            tab,
+            focus_handle,
+        }
+    }
+
+    fn dock_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tab;
+        let _ = self.app.update(cx, |app, cx| {
+            app.popout_windows.remove(&tab);
+            app.active_tab = tab;
+            cx.notify();
+        });
+        window.remove_window();
+    }
+}
+
+impl TableActions for PopoutViewWindow {
+    fn jump_to_state(&mut self, id: StateId, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.jump_to_state(id, cx));
+    }
+    fn jump_to_transition(&mut self, id: TransitionId, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.jump_to_transition(id, cx));
+    }
+    fn select_truth_table(&mut self, id: TruthTableId, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.select_truth_table(id, cx));
+    }
+    fn create_truth_table(&mut self, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.create_truth_table(cx));
+    }
+    fn delete_truth_table(&mut self, id: TruthTableId, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.delete_truth_table(id, cx));
+    }
+    fn cycle_tt_cell(
+        &mut self,
+        tt_id: TruthTableId,
+        dec_idx: usize,
+        cond_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.cycle_tt_cell(tt_id, dec_idx, cond_idx, cx));
+    }
+    fn cycle_tt_decision_action(
+        &mut self,
+        tt_id: TruthTableId,
+        dec_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.cycle_tt_decision_action(tt_id, dec_idx, cx));
+    }
+    fn evaluate_tt_now(&mut self, tt_id: TruthTableId, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.evaluate_tt_now(tt_id, cx));
+    }
+    fn add_tt_decision(&mut self, tt_id: TruthTableId, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.add_tt_decision(tt_id, cx));
+    }
+    fn delete_tt_decision(&mut self, tt_id: TruthTableId, dec_idx: usize, cx: &mut Context<Self>) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.delete_tt_decision(tt_id, dec_idx, cx));
+    }
+    fn add_tt_condition(&mut self, tt_id: TruthTableId, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.add_tt_condition(tt_id, cx));
+    }
+    fn delete_tt_condition(&mut self, tt_id: TruthTableId, idx: usize, cx: &mut Context<Self>) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.delete_tt_condition(tt_id, idx, cx));
+    }
+    fn select_tt_condition(&mut self, tt_id: TruthTableId, idx: usize, cx: &mut Context<Self>) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.select_tt_condition(tt_id, idx, cx));
+    }
+    fn add_tt_action(&mut self, tt_id: TruthTableId, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.add_tt_action(tt_id, cx));
+    }
+    fn delete_tt_action(&mut self, tt_id: TruthTableId, idx: usize, cx: &mut Context<Self>) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.delete_tt_action(tt_id, idx, cx));
+    }
+    fn select_tt_action(&mut self, tt_id: TruthTableId, idx: usize, cx: &mut Context<Self>) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.select_tt_action(tt_id, idx, cx));
+    }
+}
+
+impl HarnessActions for PopoutViewWindow {
+    fn select_scenario(&mut self, id: u64, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.select_scenario(id, cx));
+    }
+    fn create_scenario(&mut self, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.create_scenario(cx));
+    }
+    fn delete_scenario(&mut self, id: u64, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.delete_scenario(id, cx));
+    }
+    fn run_selected_scenario(&mut self, id: u64, cx: &mut Context<Self>) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.run_selected_scenario(id, cx));
+    }
+    fn run_all_scenarios(&mut self, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.run_all_scenarios(cx));
+    }
+    fn add_stimulus_step(&mut self, id: u64, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.add_stimulus_step(id, cx));
+    }
+    fn delete_stimulus_step(&mut self, id: u64, idx: usize, cx: &mut Context<Self>) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.delete_stimulus_step(id, idx, cx));
+    }
+    fn add_assertion(&mut self, id: u64, cx: &mut Context<Self>) {
+        let _ = self.app.update(cx, |app, cx| app.add_assertion(id, cx));
+    }
+    fn delete_assertion(&mut self, id: u64, idx: usize, cx: &mut Context<Self>) {
+        let _ = self
+            .app
+            .update(cx, |app, cx| app.delete_assertion(id, idx, cx));
+    }
+}
+
+impl Render for PopoutViewWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_entity) = self.app.upgrade() else {
+            return div().size_full();
+        };
+
+        // Ensure cached code is up to date when rendering CodeGen.
+        if self.tab == WorkspaceTab::CodeGen {
+            app_entity.update(cx, |app, _cx| {
+                if app.cached_code.0 != app.chart_rev || app.cached_code.1 != app.code_lang {
+                    let generated = match app.code_lang {
+                        CodeLang::C99 => crate::codegen::generate_c(&app.chart),
+                        CodeLang::Rust => crate::codegen::generate_rust(&app.chart),
+                    };
+                    app.cached_code = (app.chart_rev, app.code_lang, generated);
+                }
+            });
+        }
+
+        let (
+            theme_mode,
+            chart,
+            sim,
+            selected_tt,
+            tt_inputs,
+            selected_scenario,
+            scenario_reports,
+            harness_inputs,
+            code_lang,
+            cached_code_str,
+            status_banner,
+            hidden_signals,
+        ) = {
+            let app = app_entity.read(cx);
+            (
+                app.settings.theme,
+                app.chart.clone(),
+                app.sim.clone(),
+                app.selected_tt,
+                app.tt_inputs.clone(),
+                app.selected_scenario,
+                app.scenario_reports.clone(),
+                app.harness_inputs.clone(),
+                app.code_lang,
+                app.cached_code.2.clone(),
+                app.status_banner.clone(),
+                app.hidden_signals.clone(),
+            )
+        };
+
+        theme::set_system_appearance(window.appearance());
+        theme::set_mode(theme_mode);
+        let p = theme::palette();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py(px(6.0))
+            .bg(theme::c(p.bg_panel))
+            .border_b_1()
+            .border_color(theme::c(p.border_subtle))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::c(p.text_primary))
+                            .child(self.tab.title()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::c(p.text_muted))
+                            .child(format!("— {}", chart.name)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("popout-dock-btn")
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .bg(theme::c(p.bg_elevated))
+                    .border_1()
+                    .border_color(theme::c(p.border_subtle))
+                    .text_color(theme::c(p.text_primary))
+                    .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.16)))
+                    .on_click(cx.listener(|this, _, window, cx| this.dock_back(window, cx)))
+                    .child("↙ Dock"),
+            );
+
+        let body: gpui::AnyElement = match self.tab {
+            WorkspaceTab::TransitionTable => div()
+                .flex_1()
+                .min_h(px(0.0))
+                .h_full()
+                .child(render_transition_table(&chart, &sim, cx))
+                .into_any_element(),
+            WorkspaceTab::TruthTables => div()
+                .flex_1()
+                .min_h(px(0.0))
+                .h_full()
+                .child(render_truth_tables(&chart, &sim, selected_tt, &tt_inputs, cx))
+                .into_any_element(),
+            WorkspaceTab::TestHarness => div()
+                .flex_1()
+                .min_h(px(0.0))
+                .h_full()
+                .child(render_harness_view(
+                    &chart,
+                    selected_scenario,
+                    &scenario_reports,
+                    &harness_inputs,
+                    cx,
+                ))
+                .into_any_element(),
+            WorkspaceTab::CodeGen => div()
+                .flex_1()
+                .min_h(px(0.0))
+                .h_full()
+                .child(render_codegen_view(
+                    &cached_code_str,
+                    code_lang,
+                    status_banner.as_deref(),
+                    cx,
+                    |this, lang, cx| {
+                        let _ = this.app.update(cx, |app, cx| {
+                            app.code_lang = lang;
+                            cx.notify();
+                        });
+                    },
+                    |this, cx| {
+                        let _ = this.app.update(cx, |app, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                app.cached_code.2.clone(),
+                            ));
+                            app.status_banner = Some("Copied code to clipboard".to_string());
+                            cx.notify();
+                        });
+                    },
+                    |this, lang, cx| {
+                        let _ = this.app.update(cx, |app, cx| {
+                            app.export_generated_code(lang, cx);
+                        });
+                    },
+                ))
+                .into_any_element(),
+            WorkspaceTab::Scope => {
+                let export_btn = div()
+                    .id("popout-btn-export-csv")
+                    .px_3()
+                    .py(px(4.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(theme::c(p.accent_active))
+                    .text_color(theme::c(p.bg_app))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.app.update(cx, |app, cx| app.export_scope_csv(cx));
+                    }))
+                    .child("Export CSV")
+                    .into_any_element();
+                let scope_view = render_scope(
+                    &chart,
+                    &sim,
+                    &hidden_signals,
+                    false,
+                    |name| {
+                        let n = name.clone();
+                        div()
+                            .id(gpui::SharedString::from(format!("popout-tog-{}", name)))
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(theme::c(p.text_muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let name_inner = n.clone();
+                                let _ = this.app.update(cx, |app, cx| {
+                                    if !app.hidden_signals.remove(&name_inner) {
+                                        app.hidden_signals.insert(name_inner);
+                                    }
+                                    cx.notify();
+                                });
+                            }))
+                            .child(name)
+                            .into_any_element()
+                    },
+                    Some(export_btn),
+                );
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .h_full()
+                    .child(scope_view)
+                    .into_any_element()
+            }
+            WorkspaceTab::Chart => div().flex_1().into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .bg(theme::c(p.bg_app))
+            .text_color(theme::c(p.text_primary))
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.modifiers.secondary() && ev.keystroke.key == "w" {
+                    this.dock_back(window, cx);
+                }
+            }))
+            .child(header)
+            .child(body)
+    }
 }
 
 pub struct SettingsWindow {
@@ -5217,11 +5685,17 @@ impl Render for StateForgeApp {
         let mut tab_bar = div().flex().items_center().gap_1();
         for (i, (tab, label)) in tabs.iter().enumerate() {
             let active = self.active_tab == *tab;
+            let popped = self.popout_windows.contains_key(tab);
             let t = *tab;
+            let can_popout = t != WorkspaceTab::Chart;
             tab_bar = tab_bar.child(
                 div()
                     .id(("ws-tab", i))
-                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl_2()
+                    .pr(if can_popout { px(5.0) } else { px(8.0) })
                     .py(px(4.0))
                     .rounded_md()
                     .cursor_pointer()
@@ -5229,11 +5703,21 @@ impl Render for StateForgeApp {
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .bg(if active {
                         theme::c(p.accent_blue)
+                    } else if popped {
+                        theme::hsla_alpha(p.accent_blue, 0.14)
                     } else {
                         theme::c(p.bg_elevated)
                     })
+                    .border_1()
+                    .border_color(if active || popped {
+                        theme::c(p.accent_blue)
+                    } else {
+                        theme::c(p.border_subtle)
+                    })
                     .text_color(if active {
                         theme::c(p.bg_app)
+                    } else if popped {
+                        theme::c(p.accent_blue)
                     } else {
                         theme::c(p.text_primary)
                     })
@@ -5241,11 +5725,43 @@ impl Render for StateForgeApp {
                         if this.inline_edit.is_some() {
                             this.commit_inline_edit(cx);
                         }
-                        this.active_tab = t;
-                        window.focus(&this.root_focus);
-                        cx.notify();
+                        if this.popout_windows.contains_key(&t) {
+                            this.popout_workspace_tab(t, cx);
+                        } else {
+                            this.active_tab = t;
+                            window.focus(&this.root_focus);
+                            cx.notify();
+                        }
                     }))
-                    .child(*label),
+                    .child(*label)
+                    .children(can_popout.then(|| {
+                        div()
+                            .id(("ws-tab-popout", i))
+                            .px(px(3.0))
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(if active {
+                                theme::c(p.bg_app)
+                            } else if popped {
+                                theme::c(p.accent_blue)
+                            } else {
+                                theme::c(p.text_muted)
+                            })
+                            .hover(|s| {
+                                if active {
+                                    s.bg(theme::hsla_alpha(0x000000, 0.16))
+                                } else {
+                                    s.bg(theme::hsla_alpha(p.accent_blue, 0.18))
+                                        .text_color(theme::c(p.accent_blue))
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.popout_workspace_tab(t, cx);
+                            }))
+                            .child("↗")
+                    })),
             );
         }
 
