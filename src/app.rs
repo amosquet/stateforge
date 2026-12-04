@@ -12,9 +12,9 @@ use gpui::{
 use stateforge::export::{export_mermaid, export_scxml, export_slx_file, export_svg, import_slx_file};
 use stateforge::harness::{ScenarioReport, run_all_scenarios, run_scenario};
 use stateforge::history::{
-    SESSION_VERSION, SavedTabState, SessionState, SnapshotEntry, format_snapshot_time,
-    list_snapshots, load_session, load_snapshot, maybe_record_periodic_snapshot, now_unix_secs,
-    record_snapshot, save_session,
+    ChartDiff, DiffKind, SESSION_VERSION, SavedTabState, SessionState, SnapshotEntry, diff_charts,
+    format_snapshot_time, list_snapshots, load_session, load_snapshot,
+    maybe_record_periodic_snapshot, now_unix_secs, record_snapshot, save_session,
 };
 use stateforge::params::{
     apply_companion_m_files_for_slx, apply_params_to_chart, parse_matlab_params_file,
@@ -405,6 +405,7 @@ pub struct StateForgeApp {
     find_input: Entity<TextInput>,
     history_open: bool,
     history_entries: Vec<SnapshotEntry>,
+    history_diff: Option<(String, String, ChartDiff)>,
     onboarding: OnboardingState,
     autosave_dirty: bool,
     autosave_task: Option<Task<()>>,
@@ -894,6 +895,7 @@ impl StateForgeApp {
             find_input,
             history_open: false,
             history_entries: Vec::new(),
+            history_diff: None,
             onboarding,
             autosave_dirty: false,
             autosave_task: None,
@@ -1021,8 +1023,40 @@ impl StateForgeApp {
 
     fn open_version_history(&mut self, cx: &mut Context<Self>) {
         self.refresh_history_entries();
+        self.history_diff = None;
         self.history_open = true;
         self.find_open = false;
+        cx.notify();
+    }
+
+    fn inspect_snapshot_diff(&mut self, snapshot_id: &str, cx: &mut Context<Self>) {
+        if self
+            .history_diff
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == snapshot_id)
+        {
+            self.history_diff = None;
+            cx.notify();
+            return;
+        }
+        match load_snapshot(
+            self.current_file_path.as_deref(),
+            &self.chart.name,
+            snapshot_id,
+        ) {
+            Ok(snap) => {
+                let diff = diff_charts(&snap.chart, &self.chart);
+                let label = format!(
+                    "{} ({})",
+                    snap.meta.reason,
+                    format_snapshot_time(snap.meta.timestamp_unix, now_unix_secs())
+                );
+                self.history_diff = Some((snapshot_id.to_string(), label, diff));
+            }
+            Err(e) => {
+                self.status_banner = Some(format!("Diff failed: {}", e));
+            }
+        }
         cx.notify();
     }
 
@@ -1267,6 +1301,7 @@ impl StateForgeApp {
         }
         if self.history_open {
             self.refresh_history_entries();
+            self.history_diff = None;
         }
         self.persist_session_now(false);
         cx.notify();
@@ -6542,11 +6577,14 @@ impl Render for StateForgeApp {
 
         let history_overlay_el = self.history_open.then(|| {
             let now = now_unix_secs();
+            let active_diff_id = self.history_diff.as_ref().map(|(id, _, _)| id.as_str());
             let mut list_col = div()
                 .id("history-entries-scroll")
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
-                .max_h(px(340.0))
+                .max_h(px(380.0))
                 .overflow_y_scroll()
                 .gap_1();
 
@@ -6561,8 +6599,10 @@ impl Render for StateForgeApp {
                 );
             } else {
                 for (hi, entry) in self.history_entries.iter().enumerate() {
+                    let snap_id_diff = entry.id.clone();
                     let snap_id_open = entry.id.clone();
                     let snap_id_restore = entry.id.clone();
+                    let is_diff_selected = active_diff_id == Some(entry.id.as_str());
                     let time_str = format_snapshot_time(entry.timestamp_unix, now);
                     let stats = format!(
                         "{} states · {} transitions",
@@ -6574,9 +6614,17 @@ impl Render for StateForgeApp {
                             .px_2()
                             .py(px(6.0))
                             .rounded_md()
-                            .bg(theme::c(p.bg_elevated))
+                            .bg(if is_diff_selected {
+                                theme::hsla_alpha(p.accent_blue, 0.12)
+                            } else {
+                                theme::c(p.bg_elevated)
+                            })
                             .border_1()
-                            .border_color(theme::c(p.border_subtle))
+                            .border_color(if is_diff_selected {
+                                theme::c(p.accent_blue)
+                            } else {
+                                theme::c(p.border_subtle)
+                            })
                             .flex()
                             .items_center()
                             .justify_between()
@@ -6622,6 +6670,47 @@ impl Render for StateForgeApp {
                                     .gap_1()
                                     .child(
                                         div()
+                                            .id(("history-diff", hi))
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if is_diff_selected {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .bg(if is_diff_selected {
+                                                theme::c(p.accent_blue)
+                                            } else {
+                                                theme::c(p.bg_panel)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_diff_selected {
+                                                theme::c(p.accent_blue)
+                                            } else {
+                                                theme::c(p.border_subtle)
+                                            })
+                                            .text_color(if is_diff_selected {
+                                                theme::c(p.bg_app)
+                                            } else {
+                                                theme::c(p.text_primary)
+                                            })
+                                            .hover(|s| {
+                                                if is_diff_selected {
+                                                    s
+                                                } else {
+                                                    s.bg(theme::hsla_alpha(p.accent_blue, 0.18))
+                                                }
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.inspect_snapshot_diff(&snap_id_diff, cx);
+                                            }))
+                                            .child("Diff"),
+                                    )
+                                    .child(
+                                        div()
                                             .id(("history-open-tab", hi))
                                             .px_2()
                                             .py(px(3.0))
@@ -6662,13 +6751,157 @@ impl Render for StateForgeApp {
                 }
             }
 
+            let diff_pane = self.history_diff.as_ref().map(|(_, label, diff)| {
+                let (added, modified, removed) = diff.counts();
+                let mut rows = div()
+                    .id("history-diff-scroll")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(320.0))
+                    .overflow_y_scroll()
+                    .gap_1();
+
+                if diff.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .px_2()
+                            .py_3()
+                            .text_xs()
+                            .text_color(theme::c(p.text_muted))
+                            .child("No differences — current chart matches this snapshot."),
+                    );
+                } else {
+                    for item in &diff.items {
+                        let (badge, col) = match item.kind {
+                            DiffKind::Added => ("+", p.accent_success),
+                            DiffKind::Modified => ("~", p.accent_warning),
+                            DiffKind::Removed => ("-", p.accent_danger),
+                        };
+                        rows = rows.child(
+                            div()
+                                .px_2()
+                                .py(px(4.0))
+                                .rounded_sm()
+                                .bg(theme::c(p.bg_app))
+                                .border_1()
+                                .border_color(theme::c(p.border_subtle))
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded_sm()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .bg(theme::hsla_alpha(col, 0.18))
+                                        .text_color(theme::c(col))
+                                        .child(badge),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::c(p.text_muted))
+                                                        .child(format!("[{}]", item.category)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(theme::c(p.text_primary))
+                                                        .child(item.title.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::c(p.text_secondary))
+                                                .child(item.detail.clone()),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+
+                div()
+                    .w(px(340.0))
+                    .flex_shrink_0()
+                    .pl_3()
+                    .border_l_1()
+                    .border_color(theme::c(p.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::c(p.text_primary))
+                                    .child("Changes Since Snapshot"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(p.text_muted))
+                                    .child(label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(theme::c(p.accent_success))
+                                            .child(format!("+{} added", added)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme::c(p.accent_warning))
+                                            .child(format!("~{} modified", modified)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme::c(p.accent_danger))
+                                            .child(format!("-{} removed", removed)),
+                                    ),
+                            ),
+                    )
+                    .child(rows)
+            });
+
+            let modal_w = if diff_pane.is_some() { 920.0 } else { 580.0 };
+
             div()
                 .id("sf-history-overlay")
                 .occlude()
                 .absolute()
                 .top(px(64.0))
-                .left(px(140.0))
-                .w(px(520.0))
+                .left(px(100.0))
+                .w(px(modal_w))
                 .p_3()
                 .rounded_md()
                 .bg(theme::c(p.bg_panel))
@@ -6682,6 +6915,7 @@ impl Render for StateForgeApp {
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     if ev.keystroke.key == "escape" {
                         this.history_open = false;
+                        this.history_diff = None;
                         window.focus(&this.canvas_focus);
                         cx.stop_propagation();
                         cx.notify();
@@ -6740,13 +6974,20 @@ impl Render for StateForgeApp {
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.history_open = false;
+                                            this.history_diff = None;
                                             cx.notify();
                                         }))
                                         .child("×"),
                                 ),
                         ),
                 )
-                .child(list_col)
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(list_col)
+                        .children(diff_pane),
+                )
         });
 
         let close_confirm_overlay_el = self.pending_close_tab.and_then(|slot_id| {

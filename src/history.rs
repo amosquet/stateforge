@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::codegen::sanitize_filename;
-use crate::model::{Chart, Vec2};
+use crate::model::{Chart, Endpoint, Vec2};
 use crate::settings::default_config_dir;
 
 pub const SESSION_VERSION: u32 = 1;
@@ -366,6 +367,384 @@ fn unix_to_utc_ymd_hm(ts: u64) -> (i64, u32, u32, u32, u32) {
     (y, m, d, hh, mm)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChartDiffItem {
+    pub category: &'static str,
+    pub kind: DiffKind,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChartDiff {
+    pub items: Vec<ChartDiffItem>,
+}
+
+impl ChartDiff {
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut added = 0;
+        let mut modified = 0;
+        let mut removed = 0;
+        for item in &self.items {
+            match item.kind {
+                DiffKind::Added => added += 1,
+                DiffKind::Modified => modified += 1,
+                DiffKind::Removed => removed += 1,
+            }
+        }
+        (added, modified, removed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+fn endpoint_label(chart: &Chart, ep: Endpoint) -> String {
+    match ep {
+        Endpoint::State(id) => chart
+            .state(id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| format!("State#{}", id)),
+        Endpoint::Junction(id) => format!("Junction#{}", id),
+    }
+}
+
+/// Computes a semantic diff from `base` (older snapshot) to `current` (newer chart).
+pub fn diff_charts(base: &Chart, current: &Chart) -> ChartDiff {
+    let mut items = Vec::new();
+
+    if base.name != current.name {
+        items.push(ChartDiffItem {
+            category: "Chart",
+            kind: DiffKind::Modified,
+            title: "Chart renamed".to_string(),
+            detail: format!("{} → {}", base.name, current.name),
+        });
+    }
+    if base.decomposition != current.decomposition {
+        items.push(ChartDiffItem {
+            category: "Chart",
+            kind: DiffKind::Modified,
+            title: "Top-level decomposition".to_string(),
+            detail: format!("{:?} → {:?}", base.decomposition, current.decomposition),
+        });
+    }
+
+    // States
+    let base_states: HashMap<_, _> = base.states.iter().map(|s| (s.id, s)).collect();
+    let curr_states: HashMap<_, _> = current.states.iter().map(|s| (s.id, s)).collect();
+
+    for st in &current.states {
+        if let Some(old) = base_states.get(&st.id) {
+            let mut changes = Vec::new();
+            if old.name != st.name {
+                changes.push(format!("renamed {} → {}", old.name, st.name));
+            }
+            if old.actions_text.trim() != st.actions_text.trim() {
+                changes.push("actions updated".to_string());
+            }
+            if old.decomposition != st.decomposition {
+                changes.push(format!(
+                    "decomposition {:?} → {:?}",
+                    old.decomposition, st.decomposition
+                ));
+            }
+            if old.parent != st.parent {
+                changes.push("parent changed".to_string());
+            }
+            if old.is_subchart != st.is_subchart {
+                changes.push(if st.is_subchart {
+                    "converted to subchart".to_string()
+                } else {
+                    "unwrapped subchart".to_string()
+                });
+            }
+            if old.execution_order != st.execution_order {
+                changes.push(format!(
+                    "order #{} → #{}",
+                    old.execution_order, st.execution_order
+                ));
+            }
+            if changes.is_empty()
+                && ((old.rect.x - st.rect.x).abs() > 1.0
+                    || (old.rect.y - st.rect.y).abs() > 1.0
+                    || (old.rect.w - st.rect.w).abs() > 1.0
+                    || (old.rect.h - st.rect.h).abs() > 1.0)
+            {
+                changes.push("moved / resized".to_string());
+            }
+            if !changes.is_empty() {
+                items.push(ChartDiffItem {
+                    category: "State",
+                    kind: DiffKind::Modified,
+                    title: st.name.clone(),
+                    detail: changes.join(", "),
+                });
+            }
+        } else {
+            items.push(ChartDiffItem {
+                category: "State",
+                kind: DiffKind::Added,
+                title: st.name.clone(),
+                detail: if st.actions_text.trim().is_empty() {
+                    format!("{:?} state", st.decomposition)
+                } else {
+                    format!("{:?} state with actions", st.decomposition)
+                },
+            });
+        }
+    }
+    for old in &base.states {
+        if !curr_states.contains_key(&old.id) {
+            items.push(ChartDiffItem {
+                category: "State",
+                kind: DiffKind::Removed,
+                title: old.name.clone(),
+                detail: "removed state".to_string(),
+            });
+        }
+    }
+
+    // Transitions
+    let base_trs: HashMap<_, _> = base.transitions.iter().map(|t| (t.id, t)).collect();
+    let curr_trs: HashMap<_, _> = current.transitions.iter().map(|t| (t.id, t)).collect();
+
+    for tr in &current.transitions {
+        let src_s = tr
+            .source
+            .map(|e| endpoint_label(current, e))
+            .unwrap_or_else(|| "Default".to_string());
+        let dst_s = endpoint_label(current, tr.target);
+        let title = format!("{} → {}", src_s, dst_s);
+
+        if let Some(old) = base_trs.get(&tr.id) {
+            let mut changes = Vec::new();
+            if old.label.trim() != tr.label.trim() {
+                let a = if old.label.trim().is_empty() {
+                    "(empty)"
+                } else {
+                    old.label.trim()
+                };
+                let b = if tr.label.trim().is_empty() {
+                    "(empty)"
+                } else {
+                    tr.label.trim()
+                };
+                changes.push(format!("label '{}' → '{}'", a, b));
+            }
+            if old.source != tr.source || old.target != tr.target {
+                changes.push("endpoints changed".to_string());
+            }
+            if old.priority != tr.priority {
+                changes.push(format!("priority {} → {}", old.priority, tr.priority));
+            }
+            if old.is_inner != tr.is_inner {
+                changes.push(if tr.is_inner {
+                    "marked inner".to_string()
+                } else {
+                    "marked outer".to_string()
+                });
+            }
+            if !changes.is_empty() {
+                items.push(ChartDiffItem {
+                    category: "Transition",
+                    kind: DiffKind::Modified,
+                    title,
+                    detail: changes.join(", "),
+                });
+            }
+        } else {
+            items.push(ChartDiffItem {
+                category: "Transition",
+                kind: DiffKind::Added,
+                title,
+                detail: if tr.label.trim().is_empty() {
+                    "unlabeled transition".to_string()
+                } else {
+                    tr.label.trim().to_string()
+                },
+            });
+        }
+    }
+    for old in &base.transitions {
+        if !curr_trs.contains_key(&old.id) {
+            let src_s = old
+                .source
+                .map(|e| endpoint_label(base, e))
+                .unwrap_or_else(|| "Default".to_string());
+            let dst_s = endpoint_label(base, old.target);
+            items.push(ChartDiffItem {
+                category: "Transition",
+                kind: DiffKind::Removed,
+                title: format!("{} → {}", src_s, dst_s),
+                detail: if old.label.trim().is_empty() {
+                    "removed transition".to_string()
+                } else {
+                    old.label.trim().to_string()
+                },
+            });
+        }
+    }
+
+    // Symbols
+    let base_syms: HashMap<_, _> = base.symbols.iter().map(|s| (s.name.as_str(), s)).collect();
+    let curr_syms: HashMap<_, _> = current.symbols.iter().map(|s| (s.name.as_str(), s)).collect();
+
+    for sym in &current.symbols {
+        if let Some(old) = base_syms.get(sym.name.as_str()) {
+            let mut changes = Vec::new();
+            if old.initial_value != sym.initial_value {
+                changes.push(format!(
+                    "value {:?} → {:?}",
+                    old.initial_value, sym.initial_value
+                ));
+            }
+            if old.data_type != sym.data_type {
+                changes.push(format!("type {:?} → {:?}", old.data_type, sym.data_type));
+            }
+            if old.scope != sym.scope {
+                changes.push(format!("scope {:?} → {:?}", old.scope, sym.scope));
+            }
+            if old.min != sym.min || old.max != sym.max {
+                changes.push("min/max bounds updated".to_string());
+            }
+            if !changes.is_empty() {
+                items.push(ChartDiffItem {
+                    category: "Symbol",
+                    kind: DiffKind::Modified,
+                    title: sym.name.clone(),
+                    detail: changes.join(", "),
+                });
+            }
+        } else {
+            items.push(ChartDiffItem {
+                category: "Symbol",
+                kind: DiffKind::Added,
+                title: sym.name.clone(),
+                detail: format!("{:?} {:?} = {:?}", sym.scope, sym.data_type, sym.initial_value),
+            });
+        }
+    }
+    for old in &base.symbols {
+        if !curr_syms.contains_key(old.name.as_str()) {
+            items.push(ChartDiffItem {
+                category: "Symbol",
+                kind: DiffKind::Removed,
+                title: old.name.clone(),
+                detail: format!("removed {:?} symbol", old.scope),
+            });
+        }
+    }
+
+    // Events
+    let base_evs: HashMap<_, _> = base.events.iter().map(|e| (e.name.as_str(), e)).collect();
+    let curr_evs: HashMap<_, _> = current.events.iter().map(|e| (e.name.as_str(), e)).collect();
+    for ev in &current.events {
+        if !base_evs.contains_key(ev.name.as_str()) {
+            items.push(ChartDiffItem {
+                category: "Event",
+                kind: DiffKind::Added,
+                title: ev.name.clone(),
+                detail: "added event".to_string(),
+            });
+        }
+    }
+    for old in &base.events {
+        if !curr_evs.contains_key(old.name.as_str()) {
+            items.push(ChartDiffItem {
+                category: "Event",
+                kind: DiffKind::Removed,
+                title: old.name.clone(),
+                detail: "removed event".to_string(),
+            });
+        }
+    }
+
+    // Truth Tables
+    let base_tts: HashMap<_, _> = base.truth_tables.iter().map(|t| (t.id, t)).collect();
+    let curr_tts: HashMap<_, _> = current.truth_tables.iter().map(|t| (t.id, t)).collect();
+    for tt in &current.truth_tables {
+        if let Some(old) = base_tts.get(&tt.id) {
+            if serde_json::to_string(old).ok() != serde_json::to_string(tt).ok() {
+                items.push(ChartDiffItem {
+                    category: "Truth Table",
+                    kind: DiffKind::Modified,
+                    title: tt.name.clone(),
+                    detail: format!(
+                        "{} conditions, {} decisions",
+                        tt.conditions.len(),
+                        tt.decisions.len()
+                    ),
+                });
+            }
+        } else {
+            items.push(ChartDiffItem {
+                category: "Truth Table",
+                kind: DiffKind::Added,
+                title: tt.name.clone(),
+                detail: format!("{} conditions", tt.conditions.len()),
+            });
+        }
+    }
+    for old in &base.truth_tables {
+        if !curr_tts.contains_key(&old.id) {
+            items.push(ChartDiffItem {
+                category: "Truth Table",
+                kind: DiffKind::Removed,
+                title: old.name.clone(),
+                detail: "removed truth table".to_string(),
+            });
+        }
+    }
+
+    // Test Scenarios
+    let base_scs: HashMap<_, _> = base.scenarios.iter().map(|s| (s.id, s)).collect();
+    let curr_scs: HashMap<_, _> = current.scenarios.iter().map(|s| (s.id, s)).collect();
+    for sc in &current.scenarios {
+        if let Some(old) = base_scs.get(&sc.id) {
+            if serde_json::to_string(old).ok() != serde_json::to_string(sc).ok() {
+                items.push(ChartDiffItem {
+                    category: "Scenario",
+                    kind: DiffKind::Modified,
+                    title: sc.name.clone(),
+                    detail: format!(
+                        "{} steps, {} assertions",
+                        sc.steps.len(),
+                        sc.assertions.len()
+                    ),
+                });
+            }
+        } else {
+            items.push(ChartDiffItem {
+                category: "Scenario",
+                kind: DiffKind::Added,
+                title: sc.name.clone(),
+                detail: format!("{} steps", sc.steps.len()),
+            });
+        }
+    }
+    for old in &base.scenarios {
+        if !curr_scs.contains_key(&old.id) {
+            items.push(ChartDiffItem {
+                category: "Scenario",
+                kind: DiffKind::Removed,
+                title: old.name.clone(),
+                detail: "removed scenario".to_string(),
+            });
+        }
+    }
+
+    ChartDiff { items }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,5 +924,61 @@ mod tests {
         assert!(all.iter().any(|e| e.id == manual.id));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semantic_chart_diff_detects_added_modified_and_removed_items() {
+        use crate::model::{DataType, Symbol, SymbolScope, Transition, Value};
+
+        let mut base = Chart::blank();
+        base.name = "Demo".into();
+        base.states.push(test_state(1, "Idle"));
+        base.states.push(test_state(2, "OldState"));
+        base.transitions.push(Transition {
+            id: 10,
+            source: Some(Endpoint::State(1)),
+            target: Endpoint::State(2),
+            label: "GO".into(),
+            priority: 1,
+            ctrl_offset: Vec2::new(0.0, 0.0),
+            label_offset: Vec2::new(0.0, 0.0),
+            is_inner: false,
+            breakpoint: false,
+        });
+        base.symbols.push(Symbol {
+            name: "gain".into(),
+            scope: SymbolScope::Parameter,
+            data_type: DataType::Float,
+            initial_value: Value::Float(1.0),
+            min: None,
+            max: None,
+            array_len: None,
+            struct_type: None,
+        });
+
+        let mut curr = base.clone();
+        curr.states[0].actions_text = "entry: x = 1;".into();
+        curr.states.retain(|s| s.id != 2);
+        curr.states.push(test_state(3, "Running"));
+        curr.transitions[0].label = "START [ready]".into();
+        curr.symbols[0].initial_value = Value::Float(2.5);
+
+        let diff = diff_charts(&base, &curr);
+        let (added, modified, removed) = diff.counts();
+        assert_eq!(added, 1); // Running
+        assert_eq!(modified, 3); // Idle actions, transition label, gain value
+        assert_eq!(removed, 1); // OldState
+        assert!(diff
+            .items
+            .iter()
+            .any(|i| i.category == "State" && i.kind == DiffKind::Added && i.title == "Running"));
+        assert!(diff
+            .items
+            .iter()
+            .any(|i| i.category == "State" && i.kind == DiffKind::Removed && i.title == "OldState"));
+        assert!(diff
+            .items
+            .iter()
+            .any(|i| i.category == "Symbol" && i.kind == DiffKind::Modified && i.title == "gain"));
     }
 }
