@@ -24,18 +24,18 @@ A few years ago at an internship I was asked to recreate MathWorks Stateflow, I 
 
 ### Linux System Dependencies
 
-On Debian/Ubuntu-based distributions, install the GPUI system libraries before building:
+On Arch Linux, install the GPUI system libraries before building:
 
 ```bash
-sudo apt-get update && sudo apt-get install -y \
-  libwayland-dev \
-  libxkbcommon-dev \
-  libxkbcommon-x11-dev \
-  libxcb1-dev \
-  libvulkan-dev \
-  libfontconfig1-dev \
-  libasound2-dev \
-  pkg-config
+sudo pacman -S --needed \
+  wayland \
+  libxkbcommon \
+  libxkbcommon-x11 \
+  libxcb \
+  vulkan-icd-loader \
+  fontconfig \
+  freetype2 \
+  pkgconf
 ```
 
 ### macOS & Windows

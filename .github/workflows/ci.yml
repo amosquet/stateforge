@@ -15,19 +15,33 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [macos-latest, windows-latest]
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Linux GPUI dependencies
-        if: runner.os == 'Linux'
+      - name: Build all targets
+        run: cargo build --all-targets
+
+      - name: Run tests
+        run: cargo test
+
+  test-linux:
+    name: Build & Test (Arch Linux)
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Arch GPUI dependencies & Rust
         run: |
-          sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libvulkan-dev libfontconfig1-dev libasound2-dev pkg-config
+          pacman -Syu --noconfirm --needed rust pkgconf wayland libxkbcommon libxkbcommon-x11 libxcb vulkan-icd-loader fontconfig freetype2
 
       - name: Build all targets
         run: cargo build --all-targets
