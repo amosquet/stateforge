@@ -1,0 +1,8 @@
+/target
+*.o
+*.obj
+.DS_Store
+generated/
+*.swp
+stateflow_settings.json
+stateflow_chart.sf.json
