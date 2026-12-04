@@ -6,8 +6,8 @@ use std::path::Path;
 use flate2::read::DeflateDecoder;
 
 use crate::model::{
-    Chart, ChartEvent, DataType, Decomposition, Endpoint, JunctionKind, JunctionNode, StateId,
-    StateNode, Symbol, SymbolScope, Transition, Value, Vec2,
+    Chart, ChartEvent, DataType, Decomposition, Endpoint, JunctionKind, JunctionNode, NoteNode,
+    StateId, StateNode, Symbol, SymbolScope, Transition, Value, Vec2,
 };
 use crate::sim::SimState;
 
@@ -455,63 +455,19 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-fn extract_stateflow_xml_from_zip(bytes: &[u8]) -> Result<String, String> {
-    if bytes.len() < 22 {
-        return Err("ZIP archive too small".to_string());
-    }
-
-    // Locate End of Central Directory (PK\x05\x06)
-    let search_start = bytes.len().saturating_sub(65557);
-    let mut eocd_pos = None;
-    for i in (search_start..=bytes.len() - 22).rev() {
-        if &bytes[i..i + 4] == b"PK\x05\x06" {
-            eocd_pos = Some(i);
-            break;
-        }
-    }
-    let eocd = eocd_pos.ok_or_else(|| "ZIP End of Central Directory not found".to_string())?;
-    let cd_entries = read_u16_le(bytes, eocd + 10).ok_or("Invalid EOCD")? as usize;
-    let cd_offset = read_u32_le(bytes, eocd + 16).ok_or("Invalid EOCD")? as usize;
-
-    let mut cursor = cd_offset;
-    let mut fallback_entry: Option<(u16, usize, usize)> = None;
-    let mut exact_entry: Option<(u16, usize, usize)> = None;
-
-    for _ in 0..cd_entries {
-        if bytes.get(cursor..cursor + 4) != Some(b"PK\x01\x02") {
-            return Err("Invalid ZIP central directory header".to_string());
-        }
-        let method = read_u16_le(bytes, cursor + 10).ok_or("Truncated CD entry")?;
-        let comp_size = read_u32_le(bytes, cursor + 20).ok_or("Truncated CD entry")? as usize;
-        let name_len = read_u16_le(bytes, cursor + 28).ok_or("Truncated CD entry")? as usize;
-        let extra_len = read_u16_le(bytes, cursor + 30).ok_or("Truncated CD entry")? as usize;
-        let comment_len = read_u16_le(bytes, cursor + 32).ok_or("Truncated CD entry")? as usize;
-        let local_offset = read_u32_le(bytes, cursor + 42).ok_or("Truncated CD entry")? as usize;
-
-        let name_bytes = bytes
-            .get(cursor + 46..cursor + 46 + name_len)
-            .ok_or("Truncated CD filename")?;
-        let name = std::str::from_utf8(name_bytes).unwrap_or("");
-
-        if name == "simulink/stateflow.xml" {
-            exact_entry = Some((method, comp_size, local_offset));
-            break;
-        } else if name.ends_with("stateflow.xml") && fallback_entry.is_none() {
-            fallback_entry = Some((method, comp_size, local_offset));
-        }
-
-        cursor += 46 + name_len + extra_len + comment_len;
-    }
-
-    let (method, comp_size, local_offset) = exact_entry
-        .or(fallback_entry)
-        .ok_or_else(|| "simulink/stateflow.xml not found in .slx archive".to_string())?;
-
+fn decompress_zip_entry(
+    bytes: &[u8],
+    method: u16,
+    comp_size: usize,
+    local_offset: usize,
+) -> Result<String, String> {
     if bytes.get(local_offset..local_offset + 4) != Some(b"PK\x03\x04") {
         return Err("Invalid ZIP local file header".to_string());
     }
-    let local_name_len = read_u16_le(bytes, local_offset + 26).ok_or("Truncated local header")? as usize;
-    let local_extra_len = read_u16_le(bytes, local_offset + 28).ok_or("Truncated local header")? as usize;
+    let local_name_len =
+        read_u16_le(bytes, local_offset + 26).ok_or("Truncated local header")? as usize;
+    let local_extra_len =
+        read_u16_le(bytes, local_offset + 28).ok_or("Truncated local header")? as usize;
     let data_start = local_offset + 30 + local_name_len + local_extra_len;
     let data_slice = bytes
         .get(data_start..data_start + comp_size)
@@ -547,6 +503,78 @@ fn extract_stateflow_xml_from_zip(bytes: &[u8]) -> Result<String, String> {
     };
 
     String::from_utf8(raw_bytes).map_err(|e| format!("Invalid UTF-8 in stateflow.xml: {}", e))
+}
+
+fn extract_stateflow_xmls_from_zip(bytes: &[u8]) -> Result<Vec<String>, String> {
+    if bytes.len() < 22 {
+        return Err("ZIP archive too small".to_string());
+    }
+
+    // Locate End of Central Directory (PK\x05\x06)
+    let search_start = bytes.len().saturating_sub(65557);
+    let mut eocd_pos = None;
+    for i in (search_start..=bytes.len() - 22).rev() {
+        if &bytes[i..i + 4] == b"PK\x05\x06" {
+            eocd_pos = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "ZIP End of Central Directory not found".to_string())?;
+    let cd_entries = read_u16_le(bytes, eocd + 10).ok_or("Invalid EOCD")? as usize;
+    let cd_offset = read_u32_le(bytes, eocd + 16).ok_or("Invalid EOCD")? as usize;
+
+    let mut cursor = cd_offset;
+    let mut exact_entries: Vec<(String, u16, usize, usize)> = Vec::new();
+    let mut split_chart_entries: Vec<(String, u16, usize, usize)> = Vec::new();
+    let mut fallback_entries: Vec<(String, u16, usize, usize)> = Vec::new();
+
+    for _ in 0..cd_entries {
+        if bytes.get(cursor..cursor + 4) != Some(b"PK\x01\x02") {
+            return Err("Invalid ZIP central directory header".to_string());
+        }
+        let method = read_u16_le(bytes, cursor + 10).ok_or("Truncated CD entry")?;
+        let comp_size = read_u32_le(bytes, cursor + 20).ok_or("Truncated CD entry")? as usize;
+        let name_len = read_u16_le(bytes, cursor + 28).ok_or("Truncated CD entry")? as usize;
+        let extra_len = read_u16_le(bytes, cursor + 30).ok_or("Truncated CD entry")? as usize;
+        let comment_len = read_u16_le(bytes, cursor + 32).ok_or("Truncated CD entry")? as usize;
+        let local_offset = read_u32_le(bytes, cursor + 42).ok_or("Truncated CD entry")? as usize;
+
+        let name_bytes = bytes
+            .get(cursor + 46..cursor + 46 + name_len)
+            .ok_or("Truncated CD filename")?;
+        let name = std::str::from_utf8(name_bytes).unwrap_or("");
+
+        if name == "simulink/stateflow.xml" {
+            exact_entries.push((name.to_string(), method, comp_size, local_offset));
+        } else if name.starts_with("simulink/stateflow/chart_") && name.ends_with(".xml") {
+            split_chart_entries.push((name.to_string(), method, comp_size, local_offset));
+        } else if name.ends_with("stateflow.xml") {
+            fallback_entries.push((name.to_string(), method, comp_size, local_offset));
+        }
+
+        cursor += 46 + name_len + extra_len + comment_len;
+    }
+
+    let mut chosen = if !exact_entries.is_empty() {
+        exact_entries
+    } else if !split_chart_entries.is_empty() {
+        split_chart_entries
+    } else {
+        fallback_entries
+    };
+
+    if chosen.is_empty() {
+        return Err(
+            "This .slx file is a Simulink model with no Stateflow charts inside".to_string(),
+        );
+    }
+
+    chosen.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut xmls = Vec::with_capacity(chosen.len());
+    for (_, method, comp_size, local_offset) in chosen {
+        xmls.push(decompress_zip_entry(bytes, method, comp_size, local_offset)?);
+    }
+    Ok(xmls)
 }
 
 fn xml_prop<'a>(node: roxmltree::Node<'a, 'a>, key: &str) -> Option<&'a str> {
@@ -610,6 +638,30 @@ fn collect_slx_elements(
     for child in node.children().filter(|c| c.is_element()) {
         match child.tag_name().name() {
             "state" => {
+                let slx_state_type = xml_prop(child, "type").unwrap_or("");
+                if slx_state_type == "FUNC_STATE" {
+                    continue;
+                }
+                if slx_state_type == "GROUP_STATE" {
+                    let nid = chart.alloc_id();
+                    let text = xml_prop(child, "labelString")
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let (x, y, w, h) = xml_prop(child, "position")
+                        .map(parse_rect_str)
+                        .unwrap_or((60.0, 60.0, 180.0, 60.0));
+                    if !text.is_empty() {
+                        chart.notes.push(NoteNode {
+                            id: nid,
+                            parent: parent_state,
+                            rect: crate::model::Rect::new(x, y, w, h),
+                            text,
+                            color: 0x2a2518ff,
+                        });
+                    }
+                    continue;
+                }
                 let sid = chart.alloc_id();
                 if let Some(ssid) = child.attribute("SSID").or_else(|| child.attribute("id")) {
                     ssid_map.insert(ssid.to_string(), Endpoint::State(sid));
@@ -761,16 +813,7 @@ fn collect_slx_elements(
     }
 }
 
-pub fn import_slx_bytes(bytes: &[u8]) -> Result<Chart, String> {
-    let xml = extract_stateflow_xml_from_zip(bytes)?;
-    let doc = roxmltree::Document::parse(&xml)
-        .map_err(|e| format!("Failed to parse stateflow.xml: {}", e))?;
-
-    let chart_node = doc
-        .descendants()
-        .find(|n| n.is_element() && n.tag_name().name() == "chart")
-        .ok_or_else(|| "No <chart> element found in stateflow.xml".to_string())?;
-
+fn parse_slx_chart_node(chart_node: roxmltree::Node<'_, '_>) -> Chart {
     let mut chart = Chart::blank();
     chart.name = xml_prop(chart_node, "name")
         .unwrap_or("Imported_SLX_Chart")
@@ -814,7 +857,50 @@ pub fn import_slx_bytes(bytes: &[u8]) -> Result<Chart, String> {
     }
 
     chart.sanitize_loaded();
-    Ok(chart)
+    chart
+}
+
+pub fn import_slx_all_bytes(bytes: &[u8]) -> Result<Vec<Chart>, String> {
+    let xmls = extract_stateflow_xmls_from_zip(bytes)?;
+    let mut charts = Vec::new();
+    let mut skipped_eml = 0usize;
+    for xml in &xmls {
+        let doc = roxmltree::Document::parse(xml)
+            .map_err(|e| format!("Failed to parse Stateflow XML: {}", e))?;
+        for chart_node in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "chart")
+        {
+            if xml_prop(chart_node, "type") == Some("EML_CHART") {
+                skipped_eml += 1;
+                continue;
+            }
+            charts.push(parse_slx_chart_node(chart_node));
+        }
+    }
+    if charts.is_empty() {
+        if skipped_eml > 0 {
+            return Err(
+                "This .slx file only contains MATLAB Function blocks (EML_CHART) and no Stateflow statecharts"
+                    .to_string(),
+            );
+        }
+        return Err("No <chart> element found in Stateflow XML".to_string());
+    }
+    Ok(charts)
+}
+
+pub fn import_slx_all_file(path: &Path) -> Result<Vec<Chart>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    import_slx_all_bytes(&bytes)
+}
+
+pub fn import_slx_bytes(bytes: &[u8]) -> Result<Chart, String> {
+    import_slx_all_bytes(bytes)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No <chart> element found in Stateflow XML".to_string())
 }
 
 pub fn import_slx_file(path: &Path) -> Result<Chart, String> {
@@ -1624,4 +1710,40 @@ pub fn export_scxml(chart: &Chart) -> String {
 
     let _ = writeln!(out, "</scxml>");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_all_charts_from_multi_chart_slx() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Stateflow>
+  <machine id="1">
+    <Children>
+      <chart id="2">
+        <P Name="name">ChartAlpha</P>
+        <Children>
+          <state SSID="1"><P Name="labelString">Idle</P></state>
+        </Children>
+      </chart>
+      <chart id="3">
+        <P Name="name">ChartBeta</P>
+        <Children>
+          <state SSID="1"><P Name="labelString">Init</P></state>
+          <state SSID="2"><P Name="labelString">Active</P></state>
+        </Children>
+      </chart>
+    </Children>
+  </machine>
+</Stateflow>"#;
+        let slx = build_synthetic_slx_bytes(xml);
+        let charts = import_slx_all_bytes(&slx).expect("should parse both charts");
+        assert_eq!(charts.len(), 2);
+        assert_eq!(charts[0].name, "ChartAlpha");
+        assert_eq!(charts[0].states.len(), 1);
+        assert_eq!(charts[1].name, "ChartBeta");
+        assert_eq!(charts[1].states.len(), 2);
+    }
 }

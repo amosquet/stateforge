@@ -9,7 +9,9 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
     ScrollWheelEvent, Task, Window, actions, div, prelude::*, px,
 };
-use stateforge::export::{export_mermaid, export_scxml, export_slx_file, export_svg, import_slx_file};
+use stateforge::export::{
+    export_mermaid, export_scxml, export_slx_file, export_svg, import_slx_all_file,
+};
 use stateforge::harness::{ScenarioReport, run_all_scenarios, run_scenario};
 use stateforge::history::{
     ChartDiff, DiffKind, SESSION_VERSION, SavedTabState, SessionState, SnapshotEntry, diff_charts,
@@ -1544,6 +1546,48 @@ impl StateForgeApp {
         self.diagnostics = analyze_chart(&self.chart);
     }
 
+    fn trace_line(entry: &crate::sim::TraceEntry) -> String {
+        format!("T{:03} ({:.1}s)  {}", entry.tick, entry.time, entry.message)
+    }
+
+    fn diag_line(d: &Diagnostic) -> String {
+        format!("[{:?}] {}", d.severity, d.message)
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.status_banner = Some(format!("Copied {what} to clipboard"));
+        cx.notify();
+    }
+
+    fn copy_drawer_contents(&mut self, cx: &mut Context<Self>) {
+        match self.drawer_tab {
+            DrawerTab::Trace => {
+                let text = self
+                    .sim
+                    .trace
+                    .iter()
+                    .map(Self::trace_line)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.copy_text_to_clipboard(text, "execution trace", cx);
+            }
+            DrawerTab::Diagnostics => {
+                let text = if self.diagnostics.is_empty() {
+                    "No errors or warnings detected in chart.".to_string()
+                } else {
+                    self.diagnostics
+                        .iter()
+                        .map(Self::diag_line)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                self.copy_text_to_clipboard(text, "diagnostics", cx);
+            }
+            DrawerTab::MiniScope => {}
+        }
+    }
+
     fn sync_inspector_inputs(&mut self, cx: &mut Context<Self>) {
         match self.canvas.selection {
             Selection::State(sid) => {
@@ -1718,20 +1762,42 @@ impl StateForgeApp {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |app, cx| {
-                        match import_slx_file(&path) {
-                            Ok(mut chart) => {
-                                let param_report = apply_companion_m_files_for_slx(&path, &mut chart);
-                                let status = if param_report.updated > 0 {
-                                    format!(
-                                        "Imported {} (+{} params from {})",
+                        match import_slx_all_file(&path) {
+                            Ok(charts) => {
+                                let count = charts.len();
+                                let mut total_params = 0usize;
+                                let mut param_sources: Vec<String> = Vec::new();
+                                for mut chart in charts {
+                                    let param_report =
+                                        apply_companion_m_files_for_slx(&path, &mut chart);
+                                    total_params += param_report.updated;
+                                    for src in param_report.source_files {
+                                        if !param_sources.contains(&src) {
+                                            param_sources.push(src);
+                                        }
+                                    }
+                                    let status = if count > 1 {
+                                        format!(
+                                            "Imported {} ({} charts)",
+                                            path.display(),
+                                            count
+                                        )
+                                    } else {
+                                        format!("Imported {}", path.display())
+                                    };
+                                    app.open_chart_in_tab(chart, None, status, cx);
+                                }
+                                if total_params > 0 {
+                                    app.status_banner = Some(format!(
+                                        "Imported {} ({} chart{}, +{} params from {})",
                                         path.display(),
-                                        param_report.updated,
-                                        param_report.source_files.join(", ")
-                                    )
-                                } else {
-                                    format!("Imported {}", path.display())
-                                };
-                                app.open_chart_in_tab(chart, None, status, cx);
+                                        count,
+                                        if count == 1 { "" } else { "s" },
+                                        total_params,
+                                        param_sources.join(", ")
+                                    ));
+                                    cx.notify();
+                                }
                             }
                             Err(e) => {
                                 app.status_banner = Some(format!("SLX import error: {}", e));
@@ -7377,6 +7443,27 @@ impl Render for StateForgeApp {
                                 .child(msg.to_string()),
                         )
                     })
+                    .when(
+                        self.drawer_open
+                            && matches!(self.drawer_tab, DrawerTab::Trace | DrawerTab::Diagnostics),
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("btn-copy-drawer")
+                                    .px_2()
+                                    .py(px(1.0))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(theme::c(p.bg_elevated))
+                                    .text_color(theme::c(p.text_secondary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_drawer_contents(cx);
+                                    }))
+                                    .child("Copy"),
+                            )
+                        },
+                    )
                     .when(self.drawer_open && self.drawer_tab == DrawerTab::Trace, |d| {
                         d.child(
                             div()
@@ -7421,7 +7508,7 @@ impl Render for StateForgeApp {
                         .bg(theme::c(p.bg_app))
                         .font_family(theme::MONO_FONT)
                         .text_xs();
-                    for entry in self.sim.trace.iter().rev().take(80) {
+                    for (idx, entry) in self.sim.trace.iter().rev().take(80).enumerate() {
                         let col = match entry.kind {
                             TraceKind::Transition => p.accent_fired,
                             TraceKind::Enter => p.accent_success,
@@ -7431,11 +7518,21 @@ impl Render for StateForgeApp {
                             TraceKind::Warning => p.accent_warning,
                             _ => p.text_secondary,
                         };
+                        let line = Self::trace_line(entry);
                         list = list.child(
                             div()
+                                .id(("trace-row", idx))
                                 .flex()
                                 .gap_3()
                                 .py(px(1.0))
+                                .rounded_sm()
+                                .hover(|s| s.bg(theme::c(p.bg_elevated)))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_text_to_clipboard(line.clone(), "trace line", cx);
+                                    }),
+                                )
                                 .child(
                                     div()
                                         .w(px(74.0))
@@ -7465,6 +7562,7 @@ impl Render for StateForgeApp {
                     } else {
                         for (idx, d) in self.diagnostics.iter().enumerate() {
                             let target = d.target;
+                            let line = Self::diag_line(d);
                             let col = match d.severity {
                                 Severity::Error => p.accent_danger,
                                 Severity::Warning => p.accent_warning,
@@ -7479,6 +7577,17 @@ impl Render for StateForgeApp {
                                     .px_2()
                                     .rounded_sm()
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(theme::c(p.bg_elevated)))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.copy_text_to_clipboard(
+                                                line.clone(),
+                                                "diagnostic",
+                                                cx,
+                                            );
+                                        }),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         match target {
                                             DiagTarget::State(sid) => {
