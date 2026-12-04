@@ -174,6 +174,15 @@ fn render_appearance_pane<V: SettingsActions>(
         .items_center()
         .gap_1()
         .child(
+            seg_btn(
+                "set-theme-system",
+                "System",
+                settings.theme == ThemeMode::System,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.set_theme_mode(ThemeMode::System, cx))),
+        )
+        .child(
             seg_btn("set-theme-dark", "Dark", settings.theme == ThemeMode::Dark, p)
                 .on_click(cx.listener(|this, _, _, cx| this.set_theme_mode(ThemeMode::Dark, cx))),
         )
@@ -209,7 +218,7 @@ fn render_appearance_pane<V: SettingsActions>(
         .child(section_heading("Theme & Visuals", p))
         .child(setting_row(
             "Color Theme",
-            "Switch between dark and light interface palettes",
+            "Follow the system theme, or force dark or light mode",
             theme_ctrl,
             p,
         ))

@@ -194,6 +194,8 @@ mod tests {
         };
 
         let mut settings = AppSettings::default();
+        assert_eq!(ThemeMode::default(), ThemeMode::System);
+        assert_eq!(settings.theme, ThemeMode::System);
         assert_eq!(settings.keymap, KeymapPreset::Default);
         assert!(!default_settings_path().as_os_str().is_empty());
         assert_eq!(
@@ -248,8 +250,20 @@ mod tests {
         std::fs::remove_file(&path).expect("remove temp settings file");
 
         let legacy: AppSettings = serde_json::from_str(r#"{"theme":"Dark"}"#).expect("legacy json");
+        assert_eq!(legacy.theme, ThemeMode::Dark);
         assert_eq!(legacy.keymap, KeymapPreset::Default);
         assert_eq!(legacy.custom_keymap.add_state, "s");
+
+        let light_json: AppSettings =
+            serde_json::from_str(r#"{"theme":"Light"}"#).expect("light json");
+        assert_eq!(light_json.theme, ThemeMode::Light);
+
+        let system_json: AppSettings =
+            serde_json::from_str(r#"{"theme":"System"}"#).expect("system json");
+        assert_eq!(system_json.theme, ThemeMode::System);
+
+        let empty_json: AppSettings = serde_json::from_str(r#"{}"#).expect("empty json");
+        assert_eq!(empty_json.theme, ThemeMode::System);
 
         let mut sim = SimState::default();
         sim.apply_settings(&loaded);

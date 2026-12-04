@@ -1,0 +1,36 @@
+{
+  "name": "Untitled_Chart",
+  "description": "Blank StateForge chart",
+  "decomposition": "Exclusive",
+  "next_id": 2,
+  "states": [
+    {
+      "id": 1,
+      "name": "State_1TEST 1",
+      "parent": null,
+      "rect": {
+        "x": 260.0,
+        "y": 120.0,
+        "w": 180.0,
+        "h": 110.0
+      },
+      "decomposition": "Exclusive",
+      "execution_order": 1,
+      "actions_text": "",
+      "breakpoint": false,
+      "exit_breakpoint": false,
+      "is_subchart": false
+    }
+  ],
+  "junctions": [],
+  "transitions": [],
+  "symbols": [],
+  "events": [],
+  "truth_tables": [],
+  "notes": [],
+  "scenarios": [],
+  "functions": [],
+  "messages": [],
+  "enums": [],
+  "structs": []
+}

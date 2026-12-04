@@ -2,10 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+use gpui::SystemMenuType;
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, ScrollWheelEvent, Task,
-    Window, actions, div, prelude::*, px,
+    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, Menu, MenuItem,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    ScrollWheelEvent, Task, Window, actions, div, prelude::*, px,
 };
 use stateforge::export::{export_mermaid, export_scxml, export_slx_file, export_svg, import_slx_file};
 use stateforge::harness::{ScenarioReport, run_all_scenarios, run_scenario};
@@ -51,6 +53,8 @@ actions!(
         SaveChart,
         SaveAsChart,
         LoadChart,
+        ClearRecentFiles,
+        NoRecentFiles,
         ImportSlx,
         ExportSlx,
         ExportScxml,
@@ -76,9 +80,171 @@ actions!(
         ZoomIn,
         ZoomOut,
         ToggleMinimap,
+        ToggleLeftPane,
+        ToggleRightPane,
         ToggleDrawer,
     ]
 );
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = stateforge_menu, no_json)]
+pub struct OpenRecentFile {
+    pub path: String,
+}
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = stateforge_menu, no_json)]
+pub struct LoadExample {
+    pub index: usize,
+}
+
+const EXAMPLE_PRESETS: &[(&str, usize)] = &[
+    ("HVAC Thermostat", 0),
+    ("Automatic Transmission", 1),
+    ("Traffic Intersection", 2),
+    ("EV BMS Supervisor", 3),
+];
+
+fn recent_file_label(path: &str, all_paths: &[String]) -> String {
+    let p = std::path::Path::new(path);
+    let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or(path);
+    let duplicate_name = all_paths
+        .iter()
+        .filter(|other| {
+            std::path::Path::new(other.as_str())
+                .file_name()
+                .and_then(|s| s.to_str())
+                == Some(file_name)
+        })
+        .count()
+        > 1;
+    if duplicate_name {
+        if let Some(parent) = p
+            .parent()
+            .and_then(|par| par.file_name())
+            .and_then(|s| s.to_str())
+        {
+            return format!("{} — {}", file_name, parent);
+        }
+    }
+    file_name.to_string()
+}
+
+pub fn build_app_menus(recent_files: &[String]) -> Vec<Menu> {
+    let recent_items: Vec<MenuItem> = if recent_files.is_empty() {
+        vec![MenuItem::action("No Recent Files", NoRecentFiles)]
+    } else {
+        let mut items: Vec<MenuItem> = recent_files
+            .iter()
+            .map(|rpath| {
+                MenuItem::action(
+                    recent_file_label(rpath, recent_files),
+                    OpenRecentFile {
+                        path: rpath.clone(),
+                    },
+                )
+            })
+            .collect();
+        items.push(MenuItem::separator());
+        items.push(MenuItem::action("Clear Recent", ClearRecentFiles));
+        items
+    };
+
+    let example_items: Vec<MenuItem> = EXAMPLE_PRESETS
+        .iter()
+        .map(|(name, idx)| MenuItem::action(*name, LoadExample { index: *idx }))
+        .collect();
+
+    #[allow(unused_mut)]
+    let mut file_items = vec![
+        MenuItem::action("New Blank Chart", NewBlankChart),
+        MenuItem::separator(),
+        MenuItem::action("Open Chart...", LoadChart),
+        MenuItem::submenu(Menu {
+            name: "Open Recent".into(),
+            items: recent_items,
+        }),
+        MenuItem::submenu(Menu {
+            name: "Examples".into(),
+            items: example_items,
+        }),
+        MenuItem::action("Save Chart", SaveChart),
+        MenuItem::action("Save Chart As...", SaveAsChart),
+        MenuItem::separator(),
+        MenuItem::action("Import Simulink .slx...", ImportSlx),
+        MenuItem::action("Export Simulink .slx...", ExportSlx),
+        MenuItem::action("Export SCXML...", ExportScxml),
+        MenuItem::action("Export SVG Diagram...", ExportSvg),
+        MenuItem::action("Export Mermaid...", ExportMermaid),
+        MenuItem::action("Export Generated Code", ExportCode),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    {
+        file_items.push(MenuItem::separator());
+        file_items.push(MenuItem::action("Settings...", OpenSettings));
+        file_items.push(MenuItem::action("Quit StateForge", QuitApp));
+    }
+
+    let mut menus = Vec::new();
+    #[cfg(target_os = "macos")]
+    menus.push(Menu {
+        name: "StateForge".into(),
+        items: vec![
+            MenuItem::action("Settings...", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit StateForge", QuitApp),
+        ],
+    });
+    menus.push(Menu {
+        name: "File".into(),
+        items: file_items,
+    });
+    menus.push(Menu {
+        name: "Edit".into(),
+        items: vec![
+            MenuItem::action("Undo", UndoAction),
+            MenuItem::action("Redo", RedoAction),
+            MenuItem::separator(),
+            MenuItem::action("Copy", CopySelection),
+            MenuItem::action("Paste", PasteSelection),
+            MenuItem::action("Duplicate State", DuplicateSelection),
+            MenuItem::action("Delete Selection", DeleteSelectionAction),
+            MenuItem::separator(),
+            MenuItem::action("Align Selected Left", AlignLeftAction),
+            MenuItem::action("Align Selected Top", AlignTopAction),
+            MenuItem::separator(),
+            MenuItem::action("Find / Quick-Jump...", FindAction),
+            MenuItem::action("Auto-Layout Chart", AutoLayoutAction),
+        ],
+    });
+    menus.push(Menu {
+        name: "Simulation".into(),
+        items: vec![
+            MenuItem::action("Run / Pause", ToggleRunSim),
+            MenuItem::action("Step Forward", StepSim),
+            MenuItem::action("Step Back", StepBackSim),
+            MenuItem::action("Reset", ResetSim),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Coverage Highlighting", ToggleCoverage),
+        ],
+    });
+    menus.push(Menu {
+        name: "View".into(),
+        items: vec![
+            MenuItem::action("Fit Chart to View", FitView),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Minimap", ToggleMinimap),
+            MenuItem::action("Toggle Left Palette", ToggleLeftPane),
+            MenuItem::action("Toggle Right Inspector", ToggleRightPane),
+            MenuItem::action("Toggle Bottom Drawer", ToggleDrawer),
+        ],
+    });
+    menus
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InlineEditTarget {
@@ -136,18 +302,48 @@ impl SimSpeed {
     }
 }
 
+struct ChartDocument {
+    chart: Chart,
+    sim: SimState,
+    canvas: CanvasController,
+    undo_stack: Vec<Chart>,
+    redo_stack: Vec<Chart>,
+    chart_rev: u64,
+    saved_chart_rev: u64,
+    file_path: Option<PathBuf>,
+    selected_tt: Option<TruthTableId>,
+    selected_scenario: Option<u64>,
+    scenario_reports: HashMap<u64, ScenarioReport>,
+    active_tab: WorkspaceTab,
+    hidden_signals: HashSet<String>,
+}
+
+struct ChartDocSlot {
+    id: u64,
+    /// `None` for the currently active tab (whose live state lives on `StateForgeApp`),
+    /// `Some(...)` for every inactive tab.
+    inactive: Option<Box<ChartDocument>>,
+}
+
 pub struct StateForgeApp {
+    docs: Vec<ChartDocSlot>,
+    active_doc_idx: usize,
+    next_doc_id: u64,
+    current_file_path: Option<PathBuf>,
     chart: Chart,
     sim: SimState,
     settings: AppSettings,
     settings_window: Option<gpui::WindowHandle<SettingsWindow>>,
     open_menu: Option<&'static str>,
+    open_submenu: Option<&'static str>,
     canvas: CanvasController,
     root_focus: FocusHandle,
     canvas_focus: FocusHandle,
     active_tab: WorkspaceTab,
     drawer_tab: DrawerTab,
     drawer_open: bool,
+    left_pane_open: bool,
+    right_pane_open: bool,
     sim_running: bool,
     sim_speed: SimSpeed,
     sim_task: Option<Task<()>>,
@@ -155,11 +351,10 @@ pub struct StateForgeApp {
     redo_stack: Vec<Chart>,
     chart_rev: u64,
     saved_chart_rev: u64,
-    pending_discard_confirm: Option<&'static str>,
+    pending_close_tab: Option<u64>,
     cached_code: (u64, CodeLang, String),
     clipboard: ChartClipboard,
     diagnostics: Vec<Diagnostic>,
-    active_preset_idx: Option<usize>,
     selected_tt: Option<TruthTableId>,
     tt_inputs: TruthTableInputs,
     selected_scenario: Option<u64>,
@@ -183,15 +378,30 @@ impl Focusable for StateForgeApp {
     }
 }
 
+#[allow(dead_code)]
+enum WindowMenuItem {
+    Action(&'static str, String, usize),
+    Submenu(&'static str, &'static str),
+    Separator,
+}
+
 impl StateForgeApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root_focus = cx.focus_handle();
         window.focus(&root_focus);
         let settings = AppSettings::load();
+        theme::set_system_appearance(window.appearance());
         theme::set_mode(settings.theme);
 
-        let presets = all_presets();
-        let chart = presets.into_iter().next().unwrap_or_else(Chart::blank);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            theme::set_system_appearance(window.appearance());
+            if this.settings.theme == ThemeMode::System {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let chart = Chart::blank();
         let mut sim = SimState::default();
         sim.apply_settings(&settings);
         sim.init(&chart);
@@ -441,17 +651,27 @@ impl StateForgeApp {
         };
 
         Self {
+            docs: vec![ChartDocSlot {
+                id: 1,
+                inactive: None,
+            }],
+            active_doc_idx: 0,
+            next_doc_id: 2,
+            current_file_path: None,
             chart,
             sim,
             settings,
             settings_window: None,
             open_menu: None,
+            open_submenu: None,
             canvas,
             root_focus,
             canvas_focus: cx.focus_handle(),
             active_tab: WorkspaceTab::Chart,
             drawer_tab: DrawerTab::Trace,
             drawer_open: true,
+            left_pane_open: true,
+            right_pane_open: true,
             sim_running: false,
             sim_speed: SimSpeed::Hz2,
             sim_task: None,
@@ -459,11 +679,10 @@ impl StateForgeApp {
             redo_stack: Vec::new(),
             chart_rev: 1,
             saved_chart_rev: 1,
-            pending_discard_confirm: None,
+            pending_close_tab: None,
             cached_code: (1, code_lang, initial_code),
             clipboard: ChartClipboard::default(),
             diagnostics,
-            active_preset_idx: Some(0),
             selected_tt,
             tt_inputs: TruthTableInputs {
                 selected_cond: None,
@@ -527,9 +746,21 @@ impl StateForgeApp {
         let _ = self.settings.save();
     }
 
+    fn sync_system_menus(&self, cx: &mut Context<Self>) {
+        cx.set_menus(build_app_menus(&self.settings.recent_files));
+    }
+
+    fn clear_recent_files(&mut self, cx: &mut Context<Self>) {
+        self.settings.clear_recent_files();
+        let _ = self.settings.save();
+        self.sync_system_menus(cx);
+        self.status_banner = Some("Cleared recent files".into());
+        cx.notify();
+    }
+
     fn on_chart_mutated(&mut self) {
         self.chart_rev += 1;
-        self.pending_discard_confirm = None;
+        self.pending_close_tab = None;
         self.refresh_diagnostics();
         if self.settings.auto_reset_on_edit {
             self.stop_sim();
@@ -547,16 +778,245 @@ impl StateForgeApp {
         );
     }
 
-    fn confirm_discard_or(&mut self, action: &'static str, cx: &mut Context<Self>) -> bool {
-        if self.chart_rev != self.saved_chart_rev && self.pending_discard_confirm != Some(action) {
-            self.pending_discard_confirm = Some(action);
-            self.status_banner =
-                Some("Unsaved changes — click again to discard, or Save first".into());
-            cx.notify();
-            return false;
+    fn alloc_doc_id(&mut self) -> u64 {
+        let id = self.next_doc_id;
+        self.next_doc_id += 1;
+        id
+    }
+
+    fn tab_title(&self, idx: usize) -> String {
+        let name = if idx == self.active_doc_idx {
+            self.chart.name.as_str()
+        } else if let Some(doc) = self.docs.get(idx).and_then(|s| s.inactive.as_deref()) {
+            doc.chart.name.as_str()
+        } else {
+            ""
+        };
+        if name.trim().is_empty() {
+            "Untitled".to_string()
+        } else {
+            name.to_string()
         }
-        self.pending_discard_confirm = None;
-        true
+    }
+
+    fn tab_is_dirty(&self, idx: usize) -> bool {
+        if idx == self.active_doc_idx {
+            self.chart_rev != self.saved_chart_rev
+        } else if let Some(doc) = self.docs.get(idx).and_then(|s| s.inactive.as_deref()) {
+            doc.chart_rev != doc.saved_chart_rev
+        } else {
+            false
+        }
+    }
+
+    fn is_untouched_blank_tab(&self) -> bool {
+        self.chart_rev == self.saved_chart_rev
+            && self.current_file_path.is_none()
+            && self.chart.states.is_empty()
+            && self.chart.transitions.is_empty()
+            && self.chart.junctions.is_empty()
+            && self.chart.notes.is_empty()
+            && self.chart.truth_tables.is_empty()
+            && self.chart.scenarios.is_empty()
+    }
+
+    fn next_untitled_name(&self) -> String {
+        let used: HashSet<String> = (0..self.docs.len()).map(|i| self.tab_title(i)).collect();
+        if !used.contains("Untitled_Chart") {
+            return "Untitled_Chart".to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("Untitled_Chart_{}", n);
+            if !used.contains(&candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn make_fresh_document(&self, chart: Chart, file_path: Option<PathBuf>) -> ChartDocument {
+        let mut sim = SimState::default();
+        sim.apply_settings(&self.settings);
+        sim.init(&chart);
+        let mut canvas = CanvasController::default();
+        canvas.snap_to_grid = self.settings.snap_to_grid;
+        canvas.last_bounds.set(self.canvas.last_bounds.get());
+        canvas.fit_to_chart(&chart);
+        let selected_tt = chart.truth_tables.first().map(|t| t.id);
+        let selected_scenario = chart.scenarios.first().map(|s| s.id);
+        ChartDocument {
+            chart,
+            sim,
+            canvas,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            chart_rev: 1,
+            saved_chart_rev: 1,
+            file_path,
+            selected_tt,
+            selected_scenario,
+            scenario_reports: HashMap::new(),
+            active_tab: WorkspaceTab::Chart,
+            hidden_signals: HashSet::new(),
+        }
+    }
+
+    fn park_active_doc(&mut self) {
+        let mut parked_canvas = std::mem::take(&mut self.canvas);
+        parked_canvas.drag = DragOp::None;
+        parked_canvas.context_menu = None;
+        let doc = ChartDocument {
+            chart: std::mem::take(&mut self.chart),
+            sim: std::mem::take(&mut self.sim),
+            canvas: parked_canvas,
+            undo_stack: std::mem::take(&mut self.undo_stack),
+            redo_stack: std::mem::take(&mut self.redo_stack),
+            chart_rev: self.chart_rev,
+            saved_chart_rev: self.saved_chart_rev,
+            file_path: self.current_file_path.take(),
+            selected_tt: self.selected_tt.take(),
+            selected_scenario: self.selected_scenario.take(),
+            scenario_reports: std::mem::take(&mut self.scenario_reports),
+            active_tab: self.active_tab,
+            hidden_signals: std::mem::take(&mut self.hidden_signals),
+        };
+        if let Some(slot) = self.docs.get_mut(self.active_doc_idx) {
+            slot.inactive = Some(Box::new(doc));
+        }
+    }
+
+    fn install_doc(&mut self, mut doc: ChartDocument, cx: &mut Context<Self>) {
+        doc.canvas.snap_to_grid = self.settings.snap_to_grid;
+        doc.canvas.drag = DragOp::None;
+        doc.canvas.context_menu = None;
+        self.chart = doc.chart;
+        self.sim = doc.sim;
+        self.canvas = doc.canvas;
+        self.undo_stack = doc.undo_stack;
+        self.redo_stack = doc.redo_stack;
+        self.chart_rev = doc.chart_rev;
+        self.saved_chart_rev = doc.saved_chart_rev;
+        self.current_file_path = doc.file_path;
+        self.selected_tt = doc.selected_tt;
+        self.selected_scenario = doc.selected_scenario;
+        self.scenario_reports = doc.scenario_reports;
+        self.active_tab = doc.active_tab;
+        self.hidden_signals = doc.hidden_signals;
+        self.pending_close_tab = None;
+        self.cached_code.0 = 0;
+        self.sync_inspector_inputs(cx);
+        self.sync_tt_inputs(cx);
+        self.refresh_diagnostics();
+    }
+
+    fn switch_to_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx == self.active_doc_idx || idx >= self.docs.len() {
+            return;
+        }
+        if self.inline_edit.is_some() {
+            self.commit_inline_edit(cx);
+        }
+        self.stop_sim();
+        self.park_active_doc();
+        self.active_doc_idx = idx;
+        if let Some(doc) = self.docs[idx].inactive.take() {
+            self.install_doc(*doc, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_chart_in_tab(
+        &mut self,
+        chart: Chart,
+        file_path: Option<PathBuf>,
+        status: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_edit.is_some() {
+            self.commit_inline_edit(cx);
+        }
+        // If this file is already open in a tab, switch to it instead of duplicating.
+        if let Some(ref target_path) = file_path {
+            if self.current_file_path.as_ref() == Some(target_path) {
+                self.status_banner = Some(status);
+                cx.notify();
+                return;
+            }
+            if let Some(existing_idx) = self.docs.iter().enumerate().find_map(|(i, slot)| {
+                slot.inactive
+                    .as_deref()
+                    .and_then(|d| d.file_path.as_ref())
+                    .filter(|p| *p == target_path)
+                    .map(|_| i)
+            }) {
+                self.switch_to_tab(existing_idx, cx);
+                self.status_banner = Some(format!("Switched to {}", target_path.display()));
+                cx.notify();
+                return;
+            }
+        }
+
+        self.stop_sim();
+        let doc = self.make_fresh_document(chart, file_path);
+        if self.is_untouched_blank_tab() {
+            self.install_doc(doc, cx);
+        } else {
+            self.park_active_doc();
+            let id = self.alloc_doc_id();
+            self.docs.push(ChartDocSlot { id, inactive: None });
+            self.active_doc_idx = self.docs.len() - 1;
+            self.install_doc(doc, cx);
+        }
+        self.status_banner = Some(status);
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx >= self.docs.len() {
+            return;
+        }
+        let slot_id = self.docs[idx].id;
+        if self.tab_is_dirty(idx) && self.pending_close_tab != Some(slot_id) {
+            self.pending_close_tab = Some(slot_id);
+            self.status_banner = Some(
+                "Tab has unsaved changes — click × again to close, or Save first".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.pending_close_tab = None;
+
+        if self.docs.len() == 1 {
+            if self.inline_edit.is_some() {
+                self.commit_inline_edit(cx);
+            }
+            self.stop_sim();
+            let doc = self.make_fresh_document(Chart::blank(), None);
+            self.install_doc(doc, cx);
+            self.status_banner = Some("Reset to blank chart".to_string());
+            cx.notify();
+            return;
+        }
+
+        if idx == self.active_doc_idx {
+            if self.inline_edit.is_some() {
+                self.commit_inline_edit(cx);
+            }
+            self.stop_sim();
+            self.docs.remove(idx);
+            let next_idx = idx.min(self.docs.len() - 1);
+            self.active_doc_idx = next_idx;
+            if let Some(doc) = self.docs[next_idx].inactive.take() {
+                self.install_doc(*doc, cx);
+            }
+        } else {
+            self.docs.remove(idx);
+            if idx < self.active_doc_idx {
+                self.active_doc_idx -= 1;
+            }
+        }
+        cx.notify();
     }
 
     fn commit_inline_edit(&mut self, cx: &mut Context<Self>) {
@@ -711,58 +1171,27 @@ impl StateForgeApp {
     }
 
     fn new_blank_chart(&mut self, cx: &mut Context<Self>) {
+        if self.inline_edit.is_some() {
+            self.commit_inline_edit(cx);
+        }
         self.stop_sim();
-        self.push_undo();
-        self.active_preset_idx = None;
-        self.active_tab = WorkspaceTab::Chart;
-        self.chart = Chart::blank();
-        self.chart_rev += 1;
-        self.saved_chart_rev = self.chart_rev;
-        self.pending_discard_confirm = None;
-        self.canvas.selection = Selection::None;
-        self.canvas.multi_selected.clear();
-        self.canvas.view_root = None;
-        self.canvas.context_menu = None;
-        self.selected_tt = None;
-        self.selected_scenario = None;
-        self.scenario_reports.clear();
-        self.sync_tt_inputs(cx);
-        self.sim.init(&self.chart);
-        self.canvas.fit_to_chart(&self.chart);
-        self.sync_inspector_inputs(cx);
-        self.refresh_diagnostics();
-        self.status_banner = Some("Created new blank chart".to_string());
+        let mut chart = Chart::blank();
+        chart.name = self.next_untitled_name();
+        let doc = self.make_fresh_document(chart, None);
+        self.park_active_doc();
+        let id = self.alloc_doc_id();
+        self.docs.push(ChartDocSlot { id, inactive: None });
+        self.active_doc_idx = self.docs.len() - 1;
+        self.install_doc(doc, cx);
+        self.status_banner = Some(format!("Created new tab '{}'", self.chart.name));
         cx.notify();
     }
 
     fn load_preset(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if !self.confirm_discard_or("preset", cx) {
-            return;
-        }
         let presets = all_presets();
         if let Some(chart) = presets.into_iter().nth(idx) {
-            self.stop_sim();
-            self.active_preset_idx = Some(idx);
-            self.chart = chart;
-            self.chart_rev += 1;
-            self.saved_chart_rev = self.chart_rev;
-            self.pending_discard_confirm = None;
-            self.undo_stack.clear();
-            self.redo_stack.clear();
-            self.canvas.selection = Selection::None;
-            self.canvas.multi_selected.clear();
-            self.canvas.view_root = None;
-            self.canvas.context_menu = None;
-            self.selected_tt = self.chart.truth_tables.first().map(|t| t.id);
-            self.selected_scenario = self.chart.scenarios.first().map(|s| s.id);
-            self.scenario_reports.clear();
-            self.sync_tt_inputs(cx);
-            self.sim.init(&self.chart);
-            self.canvas.fit_to_chart(&self.chart);
-            self.sync_inspector_inputs(cx);
-            self.refresh_diagnostics();
-            self.status_banner = Some(format!("Loaded preset '{}'", self.chart.name));
-            cx.notify();
+            let name = chart.name.clone();
+            self.open_chart_in_tab(chart, None, format!("Opened example '{}'", name), cx);
         }
     }
 
@@ -777,11 +1206,13 @@ impl StateForgeApp {
                 if let Err(e) = std::fs::write(&path, json) {
                     self.status_banner = Some(format!("Save failed: {}", e));
                 } else {
+                    self.current_file_path = Some(path.clone());
                     self.settings.chart_file_path = path.display().to_string();
                     self.settings.record_recent_file(path.display().to_string());
                     let _ = self.settings.save();
+                    self.sync_system_menus(cx);
                     self.saved_chart_rev = self.chart_rev;
-                    self.pending_discard_confirm = None;
+                    self.pending_close_tab = None;
                     self.status_banner = Some(format!("Saved {}", path.display()));
                 }
             }
@@ -791,13 +1222,11 @@ impl StateForgeApp {
     }
 
     fn save_chart_json(&mut self, cx: &mut Context<Self>) {
-        let path_str = self.settings.chart_file_path.trim().to_string();
-        let path = if path_str.is_empty() {
-            PathBuf::from("stateforge_chart.sf.json")
+        if let Some(path) = self.current_file_path.clone() {
+            self.save_chart_to_path(path, cx);
         } else {
-            PathBuf::from(path_str)
-        };
-        self.save_chart_to_path(path, cx);
+            self.prompt_save_as(cx);
+        }
     }
 
     fn prompt_save_as(&mut self, cx: &mut Context<Self>) {
@@ -819,28 +1248,12 @@ impl StateForgeApp {
             Ok(json) => match serde_json::from_str::<Chart>(&json) {
                 Ok(mut chart) => {
                     chart.sanitize_loaded();
-                    self.stop_sim();
-                    self.push_undo();
-                    self.active_preset_idx = None;
-                    self.chart = chart;
-                    self.chart_rev += 1;
-                    self.saved_chart_rev = self.chart_rev;
-                    self.pending_discard_confirm = None;
-                    self.canvas.selection = Selection::None;
-                    self.canvas.multi_selected.clear();
-                    self.canvas.view_root = None;
-                    self.selected_tt = self.chart.truth_tables.first().map(|t| t.id);
-                    self.selected_scenario = self.chart.scenarios.first().map(|s| s.id);
-                    self.scenario_reports.clear();
-                    self.sim.init(&self.chart);
-                    self.canvas.fit_to_chart(&self.chart);
-                    self.sync_inspector_inputs(cx);
-                    self.sync_tt_inputs(cx);
-                    self.refresh_diagnostics();
+                    let status = format!("Loaded {}", path.display());
+                    self.open_chart_in_tab(chart, Some(path.clone()), status, cx);
                     self.settings.chart_file_path = path.display().to_string();
                     self.settings.record_recent_file(path.display().to_string());
                     let _ = self.settings.save();
-                    self.status_banner = Some(format!("Loaded {}", path.display()));
+                    self.sync_system_menus(cx);
                 }
                 Err(e) => self.status_banner = Some(format!("Invalid JSON: {}", e)),
             },
@@ -881,31 +1294,14 @@ impl StateForgeApp {
                     let _ = this.update(cx, |app, cx| {
                         match import_slx_file(&path) {
                             Ok(chart) => {
-                                app.stop_sim();
-                                app.push_undo();
-                                app.active_preset_idx = None;
-                                app.chart = chart;
-                                app.chart_rev += 1;
-                                app.saved_chart_rev = app.chart_rev;
-                                app.pending_discard_confirm = None;
-                                app.canvas.selection = Selection::None;
-                                app.canvas.multi_selected.clear();
-                                app.canvas.view_root = None;
-                                app.selected_tt = app.chart.truth_tables.first().map(|t| t.id);
-                                app.selected_scenario = app.chart.scenarios.first().map(|s| s.id);
-                                app.scenario_reports.clear();
-                                app.sim.init(&app.chart);
-                                app.canvas.fit_to_chart(&app.chart);
-                                app.sync_inspector_inputs(cx);
-                                app.sync_tt_inputs(cx);
-                                app.refresh_diagnostics();
-                                app.status_banner = Some(format!("Imported {}", path.display()));
+                                let status = format!("Imported {}", path.display());
+                                app.open_chart_in_tab(chart, None, status, cx);
                             }
                             Err(e) => {
                                 app.status_banner = Some(format!("SLX import error: {}", e));
+                                cx.notify();
                             }
                         }
-                        cx.notify();
                     });
                 }
             }
@@ -1243,6 +1639,7 @@ impl StateForgeApp {
     fn on_canvas_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if ev.keystroke.key == "escape" {
             self.open_menu = None;
+            self.open_submenu = None;
             if self.canvas.context_menu.is_some() {
                 self.canvas.context_menu = None;
                 cx.notify();
@@ -1338,6 +1735,7 @@ impl StateForgeApp {
             self.commit_inline_edit(cx);
         }
         self.open_menu = None;
+        self.open_submenu = None;
         self.find_open = false;
         self.canvas.context_menu = None;
         let world = self.canvas.screen_to_world(ev.position);
@@ -2294,6 +2692,16 @@ impl SettingsWindow {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
+        theme::set_system_appearance(window.appearance());
+        theme::set_mode(initial_settings.theme);
+
+        cx.observe_window_appearance(window, |this, window, cx| {
+            theme::set_system_appearance(window.appearance());
+            if this.settings.theme == ThemeMode::System {
+                cx.notify();
+            }
+        })
+        .detach();
 
         let export_dir = cx.new(|cx| TextInput::new(cx, "generated", false, true));
         let chart_file_path =
@@ -2602,6 +3010,7 @@ impl SettingsActions for SettingsWindow {
                                 let _ = win.app.update(cx, |app, cx| {
                                     app.settings = loaded;
                                     app.apply_and_save_settings();
+                                    app.sync_system_menus(cx);
                                     app.status_banner = Some(msg);
                                     cx.notify();
                                 });
@@ -2620,8 +3029,9 @@ impl SettingsActions for SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.settings.clone();
+        theme::set_system_appearance(window.appearance());
         theme::set_mode(settings.theme);
 
         div()
@@ -3613,59 +4023,71 @@ impl StateForgeApp {
     }
 
     #[allow(dead_code)]
-    fn window_menu_defs() -> Vec<(&'static str, Vec<(&'static str, String, usize)>)> {
+    fn window_menu_defs() -> Vec<(&'static str, Vec<WindowMenuItem>)> {
         let m = primary_mod_label();
         vec![
             (
                 "File",
                 vec![
-                    ("New Blank Chart", format!("{}+N", m), 0),
-                    ("Open Chart...", format!("{}+O", m), 1),
-                    ("Save Chart", format!("{}+S", m), 2),
-                    ("Save Chart As...", format!("Shift+{}+S", m), 3),
-                    ("Import Simulink .slx...", String::new(), 4),
-                    ("Export Simulink .slx...", String::new(), 27),
-                    ("Export SCXML...", String::new(), 28),
-                    ("Export SVG Diagram...", String::new(), 5),
-                    ("Export Mermaid...", String::new(), 6),
-                    ("Export Generated Code", format!("{}+E", m), 7),
-                    ("Settings...", format!("{}+,", m), 8),
-                    ("Quit StateForge", format!("{}+Q", m), 9),
+                    WindowMenuItem::Action("New Blank Chart", format!("{}+N", m), 0),
+                    WindowMenuItem::Separator,
+                    WindowMenuItem::Action("Open Chart...", format!("{}+O", m), 1),
+                    WindowMenuItem::Submenu("Open Recent", "Open Recent"),
+                    WindowMenuItem::Submenu("Examples", "Examples"),
+                    WindowMenuItem::Action("Save Chart", format!("{}+S", m), 2),
+                    WindowMenuItem::Action("Save Chart As...", format!("Shift+{}+S", m), 3),
+                    WindowMenuItem::Separator,
+                    WindowMenuItem::Action("Import Simulink .slx...", String::new(), 4),
+                    WindowMenuItem::Action("Export Simulink .slx...", String::new(), 27),
+                    WindowMenuItem::Action("Export SCXML...", String::new(), 28),
+                    WindowMenuItem::Action("Export SVG Diagram...", String::new(), 5),
+                    WindowMenuItem::Action("Export Mermaid...", String::new(), 6),
+                    WindowMenuItem::Action("Export Generated Code", format!("{}+E", m), 7),
+                    WindowMenuItem::Separator,
+                    WindowMenuItem::Action("Settings...", format!("{}+,", m), 8),
+                    WindowMenuItem::Action("Quit StateForge", format!("{}+Q", m), 9),
                 ],
             ),
             (
                 "Edit",
                 vec![
-                    ("Undo", format!("{}+Z", m), 10),
-                    ("Redo", format!("{}+Shift+Z", m), 11),
-                    ("Copy", format!("{}+C", m), 12),
-                    ("Paste", format!("{}+V", m), 13),
-                    ("Duplicate State", format!("{}+D", m), 14),
-                    ("Delete Selection", "Del".to_string(), 15),
-                    ("Align Selected Left", String::new(), 16),
-                    ("Align Selected Top", String::new(), 17),
-                    ("Find / Quick-Jump...", format!("{}+F", m), 29),
-                    ("Auto-Layout Chart", format!("Shift+{}+L", m), 30),
+                    WindowMenuItem::Action("Undo", format!("{}+Z", m), 10),
+                    WindowMenuItem::Action("Redo", format!("{}+Shift+Z", m), 11),
+                    WindowMenuItem::Separator,
+                    WindowMenuItem::Action("Copy", format!("{}+C", m), 12),
+                    WindowMenuItem::Action("Paste", format!("{}+V", m), 13),
+                    WindowMenuItem::Action("Duplicate State", format!("{}+D", m), 14),
+                    WindowMenuItem::Action("Delete Selection", "Del".to_string(), 15),
+                    WindowMenuItem::Separator,
+                    WindowMenuItem::Action("Align Selected Left", String::new(), 16),
+                    WindowMenuItem::Action("Align Selected Top", String::new(), 17),
+                    WindowMenuItem::Separator,
+                    WindowMenuItem::Action("Find / Quick-Jump...", format!("{}+F", m), 29),
+                    WindowMenuItem::Action("Auto-Layout Chart", format!("Shift+{}+L", m), 30),
                 ],
             ),
             (
                 "Simulation",
                 vec![
-                    ("Run / Pause", "F5".to_string(), 18),
-                    ("Step Forward", "F10".to_string(), 19),
-                    ("Step Back", "Shift+F10".to_string(), 20),
-                    ("Reset", format!("Shift+{}+T", m), 21),
-                    ("Toggle Coverage Highlighting", String::new(), 22),
+                    WindowMenuItem::Action("Run / Pause", "F5".to_string(), 18),
+                    WindowMenuItem::Action("Step Forward", "F10".to_string(), 19),
+                    WindowMenuItem::Action("Step Back", "Shift+F10".to_string(), 20),
+                    WindowMenuItem::Action("Reset", format!("Shift+{}+T", m), 21),
+                    WindowMenuItem::Separator,
+                    WindowMenuItem::Action("Toggle Coverage Highlighting", String::new(), 22),
                 ],
             ),
             (
                 "View",
                 vec![
-                    ("Fit Chart to View", format!("{}+0", m), 23),
-                    ("Zoom In", format!("{}+=", m), 24),
-                    ("Zoom Out", format!("{}+-", m), 25),
-                    ("Toggle Minimap", String::new(), 31),
-                    ("Toggle Bottom Drawer", format!("{}+J", m), 26),
+                    WindowMenuItem::Action("Fit Chart to View", format!("{}+0", m), 23),
+                    WindowMenuItem::Action("Zoom In", format!("{}+=", m), 24),
+                    WindowMenuItem::Action("Zoom Out", format!("{}+-", m), 25),
+                    WindowMenuItem::Separator,
+                    WindowMenuItem::Action("Toggle Minimap", String::new(), 31),
+                    WindowMenuItem::Action("Toggle Left Palette", String::new(), 32),
+                    WindowMenuItem::Action("Toggle Right Inspector", String::new(), 33),
+                    WindowMenuItem::Action("Toggle Bottom Drawer", format!("{}+J", m), 26),
                 ],
             ),
         ]
@@ -3707,8 +4129,16 @@ impl StateForgeApp {
                     } else {
                         theme::c(p.text_secondary)
                     })
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered && this.open_menu.is_some() && this.open_menu != Some(name) {
+                            this.open_menu = Some(name);
+                            this.open_submenu = None;
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_submenu = None;
                         this.open_menu = if this.open_menu == Some(name) {
                             None
                         } else {
@@ -3723,71 +4153,141 @@ impl StateForgeApp {
         bar
     }
 
+    fn render_recent_submenu(
+        &self,
+        p: theme::ThemePalette,
+        panel_id: (&'static str, usize),
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let mut sub = div()
+            .id(panel_id)
+            .occlude()
+            .absolute()
+            .left(px(226.0))
+            .top(px(-4.0))
+            .w(px(280.0))
+            .py_1()
+            .rounded_md()
+            .bg(theme::c(p.bg_panel))
+            .border_1()
+            .border_color(theme::c(p.border_strong))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if self.settings.recent_files.is_empty() {
+            sub = sub.child(
+                div()
+                    .px_3()
+                    .py(px(5.0))
+                    .text_xs()
+                    .text_color(theme::c(p.text_muted))
+                    .child("No Recent Files"),
+            );
+        } else {
+            for (ri, rpath) in self.settings.recent_files.iter().enumerate() {
+                let path_clone = rpath.clone();
+                let label = recent_file_label(rpath, &self.settings.recent_files);
+                sub = sub.child(
+                    div()
+                        .id(("recent-file-item", ri))
+                        .px_3()
+                        .py(px(5.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(theme::c(p.text_primary))
+                        .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.18)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_menu = None;
+                            this.open_submenu = None;
+                            this.load_chart_from_path(PathBuf::from(&path_clone), cx);
+                        }))
+                        .child(label),
+                );
+            }
+            sub = sub
+                .child(
+                    div()
+                        .my_1()
+                        .mx_2()
+                        .h(px(1.0))
+                        .bg(theme::c(p.border_subtle)),
+                )
+                .child(
+                    div()
+                        .id("recent-files-clear")
+                        .px_3()
+                        .py(px(5.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(theme::c(p.text_secondary))
+                        .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.18)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            this.open_submenu = None;
+                            this.clear_recent_files(cx);
+                        }))
+                        .child("Clear Recent"),
+                );
+        }
+        sub
+    }
+
+    fn render_examples_submenu(
+        &self,
+        p: theme::ThemePalette,
+        panel_id: (&'static str, usize),
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let mut sub = div()
+            .id(panel_id)
+            .occlude()
+            .absolute()
+            .left(px(226.0))
+            .top(px(-4.0))
+            .w(px(220.0))
+            .py_1()
+            .rounded_md()
+            .bg(theme::c(p.bg_panel))
+            .border_1()
+            .border_color(theme::c(p.border_strong))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        for (name, idx) in EXAMPLE_PRESETS {
+            let idx = *idx;
+            sub = sub.child(
+                div()
+                    .id(("example-preset-item", idx))
+                    .px_3()
+                    .py(px(5.0))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(theme::c(p.text_primary))
+                    .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.18)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        this.open_submenu = None;
+                        this.load_preset(idx, cx);
+                    }))
+                    .child(*name),
+            );
+        }
+        sub
+    }
+
     fn render_open_menu_overlay(
         &self,
         p: theme::ThemePalette,
-        has_window_menu_bar: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
         let open = self.open_menu?;
-        if open == "Recent" {
-            let top_y = if has_window_menu_bar { 68.0 } else { 40.0 };
-            let mut panel = div()
-                .id("recent-files-drop")
-                .occlude()
-                .absolute()
-                .left(px(120.0))
-                .top(px(top_y))
-                .w(px(280.0))
-                .py_1()
-                .rounded_md()
-                .bg(theme::c(p.bg_panel))
-                .border_1()
-                .border_color(theme::c(p.border_strong))
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-            if self.settings.recent_files.is_empty() {
-                panel = panel.child(
-                    div()
-                        .px_3()
-                        .py(px(5.0))
-                        .text_xs()
-                        .text_color(theme::c(p.text_muted))
-                        .child("No recent files"),
-                );
-            } else {
-                for (ri, rpath) in self.settings.recent_files.iter().enumerate() {
-                    let path_clone = rpath.clone();
-                    let display_name = std::path::Path::new(rpath)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(rpath.as_str())
-                        .to_string();
-                    panel = panel.child(
-                        div()
-                            .id(("recent-file-item", ri))
-                            .px_3()
-                            .py(px(5.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(theme::c(p.text_primary))
-                            .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.18)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.confirm_discard_or("recent", cx) {
-                                    this.open_menu = None;
-                                    this.load_chart_from_path(PathBuf::from(&path_clone), cx);
-                                }
-                            }))
-                            .child(display_name),
-                    );
-                }
-            }
-            return Some(panel);
-        }
-
         let menus = Self::window_menu_defs();
         let (mi, (_, items)) = menus
             .iter()
@@ -3816,108 +4316,206 @@ impl StateForgeApp {
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        for (ii, (label, shortcut, cmd_id)) in items.iter().enumerate() {
-            let cid = *cmd_id;
-            panel = panel.child(
-                div()
-                    .id(("win-menu-item", mi * 100 + ii))
-                    .px_3()
-                    .py(px(5.0))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(theme::c(p.text_primary))
-                    .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.18)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_menu = None;
-                        match cid {
-                            0 => {
-                                if this.confirm_discard_or("new", cx) {
-                                    this.new_blank_chart(cx);
-                                }
-                            }
-                            1 => {
-                                if this.confirm_discard_or("open", cx) {
-                                    this.prompt_open_chart(cx);
-                                }
-                            }
-                            2 => this.save_chart_json(cx),
-                            3 => this.prompt_save_as(cx),
-                            4 => {
-                                if this.confirm_discard_or("import", cx) {
-                                    this.prompt_import_slx(cx);
-                                }
-                            }
-                            5 => this.prompt_export_svg(cx),
-                            6 => this.prompt_export_mermaid(cx),
-                            7 => this.export_generated_code(this.code_lang, cx),
-                            8 => this.open_or_focus_settings(cx),
-                            9 => cx.dispatch_action(&QuitApp),
-                            10 => this.undo(cx),
-                            11 => this.redo(cx),
-                            12 => this.copy_selected(cx),
-                            13 => this.paste_copied(cx),
-                            14 => {
-                                if let Selection::State(sid) = this.canvas.selection {
-                                    this.duplicate_state(sid, cx);
-                                }
-                            }
-                            15 => this.delete_selection(cx),
-                            16 => this.align_selected_states(AlignMode::Left, cx),
-                            17 => this.align_selected_states(AlignMode::Top, cx),
-                            18 => this.toggle_run(cx),
-                            19 => this.step_once(cx),
-                            20 => this.step_back(cx),
-                            21 => this.reset_sim(cx),
-                            22 => {
-                                this.canvas.show_coverage = !this.canvas.show_coverage;
-                                cx.notify();
-                            }
-                            23 => {
-                                this.canvas.fit_to_chart(&this.chart);
-                                cx.notify();
-                            }
-                            24 => {
-                                this.canvas.zoom = (this.canvas.zoom * 1.15).clamp(0.25, 2.5);
-                                cx.notify();
-                            }
-                            25 => {
-                                this.canvas.zoom = (this.canvas.zoom * 0.85).clamp(0.25, 2.5);
-                                cx.notify();
-                            }
-                            26 => {
-                                this.drawer_open = !this.drawer_open;
-                                cx.notify();
-                            }
-                            27 => this.prompt_export_slx(cx),
-                            28 => this.prompt_export_scxml(cx),
-                            29 => {
-                                this.find_open = true;
-                                this.pending_focus_find = true;
-                                cx.notify();
-                            }
-                            30 => this.auto_layout_chart(cx),
-                            31 => {
-                                this.settings.show_minimap = !this.settings.show_minimap;
-                                this.apply_and_save_settings();
-                                cx.notify();
-                            }
-                            _ => {}
-                        }
-                    }))
-                    .child(label.to_string())
-                    .child(
+        for (ii, item) in items.iter().enumerate() {
+            match item {
+                WindowMenuItem::Separator => {
+                    panel = panel.child(
                         div()
-                            .text_color(theme::c(p.text_muted))
-                            .child(shortcut.clone()),
-                    ),
-            );
+                            .my_1()
+                            .mx_2()
+                            .h(px(1.0))
+                            .bg(theme::c(p.border_subtle)),
+                    );
+                }
+                WindowMenuItem::Submenu(label, sub_id) => {
+                    let sub_id = *sub_id;
+                    let sub_open = self.open_submenu == Some(sub_id);
+                    panel = panel.child(
+                        div()
+                            .id(("win-menu-sub", mi * 100 + ii))
+                            .relative()
+                            .px_3()
+                            .py(px(5.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .bg(if sub_open {
+                                theme::hsla_alpha(p.accent_blue, 0.18)
+                            } else {
+                                theme::hsla_alpha(p.bg_panel, 0.0)
+                            })
+                            .text_color(theme::c(p.text_primary))
+                            .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.18)))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                if *hovered && this.open_submenu != Some(sub_id) {
+                                    this.open_submenu = Some(sub_id);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_submenu = Some(sub_id);
+                                cx.notify();
+                            }))
+                            .child(*label)
+                            .child(div().text_color(theme::c(p.text_muted)).child("▸"))
+                            .children(sub_open.then(|| {
+                                match sub_id {
+                                    "Examples" => self.render_examples_submenu(
+                                        p,
+                                        ("win-submenu-drop", mi * 100 + ii),
+                                        cx,
+                                    ),
+                                    _ => self.render_recent_submenu(
+                                        p,
+                                        ("win-submenu-drop", mi * 100 + ii),
+                                        cx,
+                                    ),
+                                }
+                            })),
+                    );
+                }
+                WindowMenuItem::Action(label, shortcut, cmd_id) => {
+                    let cid = *cmd_id;
+                    panel = panel.child(
+                        div()
+                            .id(("win-menu-item", mi * 100 + ii))
+                            .px_3()
+                            .py(px(5.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(theme::c(p.text_primary))
+                            .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.18)))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if *hovered && this.open_submenu.is_some() {
+                                    this.open_submenu = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_menu = None;
+                                this.open_submenu = None;
+                                match cid {
+                                    0 => this.new_blank_chart(cx),
+                                    1 => this.prompt_open_chart(cx),
+                                    2 => this.save_chart_json(cx),
+                                    3 => this.prompt_save_as(cx),
+                                    4 => this.prompt_import_slx(cx),
+                                    5 => this.prompt_export_svg(cx),
+                                    6 => this.prompt_export_mermaid(cx),
+                                    7 => this.export_generated_code(this.code_lang, cx),
+                                    8 => this.open_or_focus_settings(cx),
+                                    9 => cx.dispatch_action(&QuitApp),
+                                    10 => this.undo(cx),
+                                    11 => this.redo(cx),
+                                    12 => this.copy_selected(cx),
+                                    13 => this.paste_copied(cx),
+                                    14 => {
+                                        if let Selection::State(sid) = this.canvas.selection {
+                                            this.duplicate_state(sid, cx);
+                                        }
+                                    }
+                                    15 => this.delete_selection(cx),
+                                    16 => this.align_selected_states(AlignMode::Left, cx),
+                                    17 => this.align_selected_states(AlignMode::Top, cx),
+                                    18 => this.toggle_run(cx),
+                                    19 => this.step_once(cx),
+                                    20 => this.step_back(cx),
+                                    21 => this.reset_sim(cx),
+                                    22 => {
+                                        this.canvas.show_coverage = !this.canvas.show_coverage;
+                                        cx.notify();
+                                    }
+                                    23 => {
+                                        this.canvas.fit_to_chart(&this.chart);
+                                        cx.notify();
+                                    }
+                                    24 => {
+                                        this.canvas.zoom =
+                                            (this.canvas.zoom * 1.15).clamp(0.25, 2.5);
+                                        cx.notify();
+                                    }
+                                    25 => {
+                                        this.canvas.zoom =
+                                            (this.canvas.zoom * 0.85).clamp(0.25, 2.5);
+                                        cx.notify();
+                                    }
+                                    26 => {
+                                        this.drawer_open = !this.drawer_open;
+                                        cx.notify();
+                                    }
+                                    27 => this.prompt_export_slx(cx),
+                                    28 => this.prompt_export_scxml(cx),
+                                    29 => {
+                                        this.find_open = true;
+                                        this.pending_focus_find = true;
+                                        cx.notify();
+                                    }
+                                    30 => this.auto_layout_chart(cx),
+                                    31 => {
+                                        this.settings.show_minimap = !this.settings.show_minimap;
+                                        this.apply_and_save_settings();
+                                        cx.notify();
+                                    }
+                                    32 => {
+                                        this.left_pane_open = !this.left_pane_open;
+                                        cx.notify();
+                                    }
+                                    33 => {
+                                        this.right_pane_open = !this.right_pane_open;
+                                        cx.notify();
+                                    }
+                                    _ => {}
+                                }
+                            }))
+                            .child(label.to_string())
+                            .child(
+                                div()
+                                    .text_color(theme::c(p.text_muted))
+                                    .child(shortcut.clone()),
+                            ),
+                    );
+                }
+            }
         }
 
         Some(panel)
+    }
+}
+
+fn render_collapsed_side_rail(
+    id: &'static str,
+    is_left: bool,
+    arrow: &'static str,
+    p: theme::ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    let rail = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .items_center()
+        .w(px(24.0))
+        .h_full()
+        .pt_2()
+        .cursor_pointer()
+        .bg(theme::c(p.bg_panel))
+        .hover(|s| s.bg(theme::c(p.bg_elevated)))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::c(p.text_secondary))
+                .child(arrow),
+        );
+    if is_left {
+        rail.border_r_1().border_color(theme::c(p.border_subtle))
+    } else {
+        rail.border_l_1().border_color(theme::c(p.border_subtle))
     }
 }
 
@@ -3932,8 +4530,9 @@ impl Render for StateForgeApp {
             let fh = self.find_input.read(cx).focus_handle.clone();
             window.focus(&fh);
         }
+        theme::set_system_appearance(window.appearance());
+        theme::set_mode(self.settings.theme);
         let p = theme::palette();
-        let is_dirty = self.chart_rev != self.saved_chart_rev;
         let err_count = self
             .diagnostics
             .iter()
@@ -3946,15 +4545,22 @@ impl Render for StateForgeApp {
             .count();
         let cov = self.sim.coverage_report(&self.chart);
 
-        // Top Bar
-        let preset_names = ["HVAC", "Transmission", "Traffic", "BMS"];
-        let mut preset_bar = div().flex().items_center().gap_1();
-        for (idx, pname) in preset_names.iter().enumerate() {
-            let active = self.active_preset_idx == Some(idx);
-            preset_bar = preset_bar.child(
+        // Top Bar: multi-chart document tabs
+        let mut doc_tab_bar = div().flex().items_center().gap_1().flex_wrap();
+        for idx in 0..self.docs.len() {
+            let active = idx == self.active_doc_idx;
+            let dirty = self.tab_is_dirty(idx);
+            let title = self.tab_title(idx);
+            let slot_id = self.docs[idx].id;
+            let confirm_close = self.pending_close_tab == Some(slot_id);
+            doc_tab_bar = doc_tab_bar.child(
                 div()
-                    .id(("preset", idx))
-                    .px_2()
+                    .id(("doc-tab", slot_id as usize))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl_2()
+                    .pr(px(5.0))
                     .py(px(4.0))
                     .rounded_md()
                     .cursor_pointer()
@@ -3965,14 +4571,57 @@ impl Render for StateForgeApp {
                         theme::c(p.bg_elevated)
                     })
                     .border_1()
-                    .border_color(if active {
+                    .border_color(if confirm_close {
+                        theme::c(p.accent_danger)
+                    } else if active {
                         theme::c(p.accent_blue)
                     } else {
                         theme::c(p.border_subtle)
                     })
-                    .text_color(theme::c(p.text_primary))
-                    .on_click(cx.listener(move |this, _, _, cx| this.load_preset(idx, cx)))
-                    .child(*pname),
+                    .text_color(if active {
+                        theme::c(p.text_primary)
+                    } else {
+                        theme::c(p.text_secondary)
+                    })
+                    .hover(|s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(theme::hsla_alpha(p.accent_blue, 0.10))
+                                .text_color(theme::c(p.text_primary))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.switch_to_tab(idx, cx)))
+                    .child(title)
+                    .children(dirty.then(|| {
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::c(p.accent_warning))
+                            .child("•")
+                    }))
+                    .child(
+                        div()
+                            .id(("doc-tab-close", slot_id as usize))
+                            .px(px(3.0))
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(if confirm_close {
+                                theme::c(p.accent_danger)
+                            } else {
+                                theme::c(p.text_muted)
+                            })
+                            .hover(|s| {
+                                s.bg(theme::hsla_alpha(p.accent_danger, 0.18))
+                                    .text_color(theme::c(p.accent_danger))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(idx, cx);
+                            }))
+                            .child("×"),
+                    ),
             );
         }
 
@@ -4050,68 +4699,11 @@ impl Render for StateForgeApp {
                             .border_color(theme::c(p.accent_blue))
                             .text_color(theme::c(p.accent_blue))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.confirm_discard_or("new", cx) {
-                                    this.new_blank_chart(cx);
-                                }
+                                this.new_blank_chart(cx);
                             }))
                             .child("+ New"),
                     )
-                    .child(
-                        div()
-                            .id("btn-open-chart")
-                            .px_2()
-                            .py(px(4.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(theme::c(p.bg_elevated))
-                            .border_1()
-                            .border_color(theme::c(p.border_subtle))
-                            .text_color(theme::c(p.text_primary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.confirm_discard_or("open", cx) {
-                                    this.prompt_open_chart(cx);
-                                }
-                            }))
-                            .child("Open"),
-                    )
-                    .child({
-                        let recent_open = self.open_menu == Some("Recent");
-                        div()
-                            .id("btn-recent-files")
-                            .px_2()
-                            .py(px(4.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(if recent_open {
-                                theme::hsla_alpha(p.accent_blue, 0.18)
-                            } else {
-                                theme::c(p.bg_elevated)
-                            })
-                            .border_1()
-                            .border_color(theme::c(p.border_subtle))
-                            .text_color(theme::c(p.text_secondary))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_menu = if this.open_menu == Some("Recent") {
-                                    None
-                                } else {
-                                    Some("Recent")
-                                };
-                                cx.notify();
-                            }))
-                            .child("Recent ▾")
-                    })
-                    .children(is_dirty.then(|| {
-                        div()
-                            .px(px(4.0))
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::c(p.accent_warning))
-                            .child("•")
-                    }))
-                    .child(preset_bar),
+                    .child(doc_tab_bar),
             )
             .child(tab_bar)
             .child(
@@ -4247,23 +4839,6 @@ impl Render for StateForgeApp {
                             .text_xs()
                             .text_color(theme::c(p.accent_blue))
                             .child(format!("T{} · {:.1}s", self.sim.tick, self.sim.sim_time)),
-                    )
-                    .child(
-                        div()
-                            .id("btn-open-settings")
-                            .px_2()
-                            .py(px(4.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(theme::c(p.bg_elevated))
-                            .border_1()
-                            .border_color(theme::c(p.border_subtle))
-                            .text_color(theme::c(p.text_primary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_or_focus_settings(cx);
-                            }))
-                            .child("⚙ Settings"),
                     ),
             );
 
@@ -4290,11 +4865,33 @@ impl Render for StateForgeApp {
             .border_color(theme::c(p.border_subtle))
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::c(p.text_muted))
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .pb_1()
-                    .child("PALETTE"),
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::c(p.text_muted))
+                            .child("PALETTE"),
+                    )
+                    .child(
+                        div()
+                            .id("left-pane-toggle")
+                            .px_1()
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme::c(p.text_secondary))
+                            .hover(|s| s.bg(theme::c(p.bg_elevated)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.left_pane_open = false;
+                                cx.notify();
+                            }))
+                            .child("◀"),
+                    ),
             );
 
         for (i, tool) in tools.iter().enumerate() {
@@ -4839,12 +5436,23 @@ impl Render for StateForgeApp {
                 .child(results_col)
         });
 
+        let left_pane = if self.left_pane_open {
+            left_palette.into_any_element()
+        } else {
+            render_collapsed_side_rail("left-pane-toggle", true, "▶", p)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.left_pane_open = true;
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+
         let center_content = match self.active_tab {
             WorkspaceTab::Chart => div()
                 .flex()
                 .flex_1()
                 .h_full()
-                .child(left_palette)
+                .child(left_pane)
                 .child(
                     div()
                         .flex()
@@ -5237,22 +5845,73 @@ impl Render for StateForgeApp {
             None
         };
 
-        // Right Inspector
-        let inspector = render_inspector(
-            &self.chart,
-            &self.sim,
-            self.canvas.selection,
-            self.canvas.multi_selected.len(),
-            &self.inputs,
-            cx,
-        );
+        // Right Collapsible Inspector
+        let inspector = if self.right_pane_open {
+            let body = render_inspector(
+                &self.chart,
+                &self.sim,
+                self.canvas.selection,
+                self.canvas.multi_selected.len(),
+                &self.inputs,
+                cx,
+            );
+            div()
+                .flex()
+                .flex_col()
+                .w(px(330.0))
+                .h_full()
+                .bg(theme::c(p.bg_panel))
+                .border_l_1()
+                .border_color(theme::c(p.border_subtle))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .h(px(30.0))
+                        .border_b_1()
+                        .border_color(theme::c(p.border_subtle))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::c(p.text_muted))
+                                .child("INSPECTOR"),
+                        )
+                        .child(
+                            div()
+                                .id("right-pane-toggle")
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(theme::c(p.text_secondary))
+                                .hover(|s| s.bg(theme::c(p.bg_elevated)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.right_pane_open = false;
+                                    cx.notify();
+                                }))
+                                .child("Collapse ▶"),
+                        ),
+                )
+                .child(body)
+                .into_any_element()
+        } else {
+            render_collapsed_side_rail("right-pane-toggle", false, "◀", p)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.right_pane_open = true;
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
 
         #[cfg(not(target_os = "macos"))]
         let window_menu_bar = Some(self.render_window_menu_bar(p, cx));
         #[cfg(target_os = "macos")]
         let window_menu_bar: Option<gpui::Div> = None;
-        let open_menu_overlay =
-            self.render_open_menu_overlay(p, window_menu_bar.is_some(), cx);
+        let open_menu_overlay = self.render_open_menu_overlay(p, cx);
 
         div()
             .relative()
@@ -5268,8 +5927,9 @@ impl Render for StateForgeApp {
             .bg(theme::c(p.bg_app))
             .text_color(theme::c(p.text_primary))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.open_menu.is_some() {
+                if this.open_menu.is_some() || this.open_submenu.is_some() {
                     this.open_menu = None;
+                    this.open_submenu = None;
                     cx.notify();
                 }
             }))
@@ -5289,9 +5949,7 @@ impl Render for StateForgeApp {
                 this.open_or_focus_settings(cx);
             }))
             .on_action(cx.listener(|this, _: &NewBlankChart, _, cx| {
-                if this.confirm_discard_or("new", cx) {
-                    this.new_blank_chart(cx);
-                }
+                this.new_blank_chart(cx);
             }))
             .on_action(cx.listener(|this, _: &SaveChart, _, cx| {
                 this.save_chart_json(cx);
@@ -5300,14 +5958,19 @@ impl Render for StateForgeApp {
                 this.prompt_save_as(cx);
             }))
             .on_action(cx.listener(|this, _: &LoadChart, _, cx| {
-                if this.confirm_discard_or("open", cx) {
-                    this.prompt_open_chart(cx);
-                }
+                this.prompt_open_chart(cx);
+            }))
+            .on_action(cx.listener(|this, act: &OpenRecentFile, _, cx| {
+                this.load_chart_from_path(PathBuf::from(&act.path), cx);
+            }))
+            .on_action(cx.listener(|this, act: &LoadExample, _, cx| {
+                this.load_preset(act.index, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClearRecentFiles, _, cx| {
+                this.clear_recent_files(cx);
             }))
             .on_action(cx.listener(|this, _: &ImportSlx, _, cx| {
-                if this.confirm_discard_or("import", cx) {
-                    this.prompt_import_slx(cx);
-                }
+                this.prompt_import_slx(cx);
             }))
             .on_action(cx.listener(|this, _: &ExportSlx, _, cx| {
                 this.prompt_export_slx(cx);
@@ -5391,6 +6054,14 @@ impl Render for StateForgeApp {
                 this.apply_and_save_settings();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleLeftPane, _, cx| {
+                this.left_pane_open = !this.left_pane_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRightPane, _, cx| {
+                this.right_pane_open = !this.right_pane_open;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleDrawer, _, cx| {
                 this.drawer_open = !this.drawer_open;
                 cx.notify();
@@ -5416,5 +6087,176 @@ impl Render for StateForgeApp {
             )
             .children(find_overlay_el)
             .children(open_menu_overlay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_file_label_disambiguates_duplicate_filenames() {
+        let all = vec![
+            "/tmp/alpha/chart.sf.json".to_string(),
+            "/tmp/beta/chart.sf.json".to_string(),
+            "/tmp/gamma/unique.sf.json".to_string(),
+        ];
+        assert_eq!(recent_file_label(&all[0], &all), "chart.sf.json — alpha");
+        assert_eq!(recent_file_label(&all[1], &all), "chart.sf.json — beta");
+        assert_eq!(recent_file_label(&all[2], &all), "unique.sf.json");
+    }
+
+    #[test]
+    fn build_app_menus_includes_open_recent_submenu() {
+        let empty_menus = build_app_menus(&[]);
+        let file_menu = empty_menus
+            .iter()
+            .find(|m| m.name == "File")
+            .expect("File menu exists");
+        let recent_sub = file_menu.items.iter().find_map(|item| match item {
+            MenuItem::Submenu(sub) if sub.name == "Open Recent" => Some(sub),
+            _ => None,
+        });
+        let recent_sub = recent_sub.expect("Open Recent submenu exists when empty");
+        assert_eq!(recent_sub.items.len(), 1);
+        match &recent_sub.items[0] {
+            MenuItem::Action { name, .. } => assert_eq!(name.as_ref(), "No Recent Files"),
+            _ => panic!("expected No Recent Files action"),
+        }
+
+        let recent = vec![
+            "/tmp/proj1/motor.sf.json".to_string(),
+            "/tmp/proj2/hvac.sf.json".to_string(),
+        ];
+        let populated_menus = build_app_menus(&recent);
+        let file_menu = populated_menus
+            .iter()
+            .find(|m| m.name == "File")
+            .expect("File menu exists");
+        let recent_sub = file_menu
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Submenu(sub) if sub.name == "Open Recent" => Some(sub),
+                _ => None,
+            })
+            .expect("Open Recent submenu exists when populated");
+        assert_eq!(recent_sub.items.len(), 4);
+        match &recent_sub.items[0] {
+            MenuItem::Action { name, .. } => assert_eq!(name.as_ref(), "motor.sf.json"),
+            _ => panic!("expected first recent file item"),
+        }
+        match &recent_sub.items[1] {
+            MenuItem::Action { name, .. } => assert_eq!(name.as_ref(), "hvac.sf.json"),
+            _ => panic!("expected second recent file item"),
+        }
+        assert!(matches!(recent_sub.items[2], MenuItem::Separator));
+        match &recent_sub.items[3] {
+            MenuItem::Action { name, .. } => assert_eq!(name.as_ref(), "Clear Recent"),
+            _ => panic!("expected Clear Recent action"),
+        }
+    }
+
+    #[test]
+    fn window_file_menu_contains_open_and_open_recent_submenu() {
+        let defs = StateForgeApp::window_menu_defs();
+        let (_, file_items) = defs
+            .iter()
+            .find(|(name, _)| *name == "File")
+            .expect("File menu exists");
+        assert!(file_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Action("Open Chart...", _, 1)
+        )));
+        assert!(file_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Submenu("Open Recent", "Open Recent")
+        )));
+    }
+
+    #[test]
+    fn view_menus_include_left_and_right_pane_toggles() {
+        let menus = build_app_menus(&[]);
+        let view_menu = menus
+            .iter()
+            .find(|m| m.name == "View")
+            .expect("View menu exists");
+        assert!(view_menu.items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action { name, .. } if name.as_ref() == "Toggle Left Palette"
+        )));
+        assert!(view_menu.items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action { name, .. } if name.as_ref() == "Toggle Right Inspector"
+        )));
+
+        let defs = StateForgeApp::window_menu_defs();
+        let (_, view_items) = defs
+            .iter()
+            .find(|(name, _)| *name == "View")
+            .expect("View menu exists");
+        assert!(view_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Action("Toggle Left Palette", _, 32)
+        )));
+        assert!(view_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Action("Toggle Right Inspector", _, 33)
+        )));
+    }
+
+    #[test]
+    fn menus_include_settings_entry() {
+        let menus = build_app_menus(&[]);
+        #[cfg(target_os = "macos")]
+        let settings_menu_name = "StateForge";
+        #[cfg(not(target_os = "macos"))]
+        let settings_menu_name = "File";
+        let settings_menu = menus
+            .iter()
+            .find(|m| m.name == settings_menu_name)
+            .expect("settings parent menu exists");
+        assert!(settings_menu.items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action { name, .. } if name.as_ref() == "Settings..."
+        )));
+
+        let defs = StateForgeApp::window_menu_defs();
+        let (_, file_items) = defs
+            .iter()
+            .find(|(name, _)| *name == "File")
+            .expect("File menu exists");
+        assert!(file_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Action("Settings...", _, 8)
+        )));
+    }
+
+    #[test]
+    fn file_menus_include_examples_submenu() {
+        let menus = build_app_menus(&[]);
+        let file_menu = menus
+            .iter()
+            .find(|m| m.name == "File")
+            .expect("File menu exists");
+        let examples_sub = file_menu
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Submenu(sub) if sub.name == "Examples" => Some(sub),
+                _ => None,
+            })
+            .expect("Examples submenu exists");
+        assert_eq!(examples_sub.items.len(), EXAMPLE_PRESETS.len());
+
+        let defs = StateForgeApp::window_menu_defs();
+        let (_, file_items) = defs
+            .iter()
+            .find(|(name, _)| *name == "File")
+            .expect("File menu exists");
+        assert!(file_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Submenu("Examples", "Examples")
+        )));
     }
 }

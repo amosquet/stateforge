@@ -59,6 +59,7 @@ pub fn primary_mod_label() -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeMode {
     #[default]
+    System,
     Dark,
     Light,
 }
@@ -285,7 +286,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::System,
             keymap: KeymapPreset::Default,
             custom_keymap: CustomKeymap::default(),
             show_grid: true,
@@ -352,6 +353,10 @@ impl AppSettings {
         self.recent_files.retain(|p| p != &path);
         self.recent_files.insert(0, path);
         self.recent_files.truncate(8);
+    }
+
+    pub fn clear_recent_files(&mut self) {
+        self.recent_files.clear();
     }
 
     pub fn effective_space_pan(&self) -> bool {

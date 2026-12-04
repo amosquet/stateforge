@@ -1186,7 +1186,8 @@ fn paint_state(
             format!("⊞ {}", st.name)
         } else {
             st.name.clone()
-        };
+        }
+        .replace(['\r', '\n'], " ");
         let title_text = SharedString::from(title_str);
         let run = TextRun {
             len: title_text.len(),
@@ -1690,7 +1691,7 @@ fn paint_transition(
         let mut style = window.text_style();
         style.font_family = theme::MONO_FONT.into();
         let fsize = px((10.5 * zoom).clamp(8.0, 13.5));
-        let lbl = SharedString::from(tr.label.clone());
+        let lbl = SharedString::from(tr.label.replace(['\r', '\n'], " "));
         let run = TextRun {
             len: lbl.len(),
             font: style.font(),

@@ -362,10 +362,11 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             let clean = if self.multiline {
-                text
+                normalized
             } else {
-                text.replace('\n', " ")
+                normalized.replace('\n', " ")
             };
             self.replace_text_in_range(None, &clean, window, cx);
         }
@@ -634,19 +635,24 @@ impl Element for TextElement {
         let mut line_ranges = Vec::new();
 
         if is_empty {
-            let run = TextRun {
-                len: placeholder.len(),
-                font: style.font(),
-                color: text_color.into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            lines.push(
-                window
-                    .text_system()
-                    .shape_line(placeholder, font_size, &[run], None),
-            );
+            for part in placeholder.split('\n') {
+                let part = part.trim_end_matches('\r');
+                let run = TextRun {
+                    len: part.len(),
+                    font: style.font(),
+                    color: text_color.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let runs = if part.is_empty() { vec![] } else { vec![run] };
+                lines.push(window.text_system().shape_line(
+                    SharedString::from(part.to_string()),
+                    font_size,
+                    &runs,
+                    None,
+                ));
+            }
             line_ranges.push(0..0);
         } else {
             let mut offset = 0usize;
@@ -656,8 +662,9 @@ impl Element for TextElement {
                 line_ranges.push(start..end);
                 offset = end + 1;
 
+                let display_part = part.replace('\r', "");
                 let run = TextRun {
-                    len: part.len(),
+                    len: display_part.len(),
                     font: style.font(),
                     color: text_color.into(),
                     background_color: None,
@@ -672,9 +679,9 @@ impl Element for TextElement {
                     },
                     strikethrough: None,
                 };
-                let runs = if part.is_empty() { vec![] } else { vec![run] };
+                let runs = if display_part.is_empty() { vec![] } else { vec![run] };
                 lines.push(window.text_system().shape_line(
-                    SharedString::from(part.to_string()),
+                    SharedString::from(display_part),
                     font_size,
                     &runs,
                     None,

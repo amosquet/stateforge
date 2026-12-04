@@ -1,9 +1,10 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use gpui::{Hsla, Pixels, rgb};
+use gpui::{Hsla, Pixels, WindowAppearance, rgb};
 use stateforge::settings::ThemeMode;
 
 static THEME_MODE: AtomicU8 = AtomicU8::new(0);
+static SYSTEM_IS_LIGHT: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
 pub const MONO_FONT: &str = "Menlo";
@@ -96,24 +97,49 @@ impl ThemePalette {
 
 pub fn set_mode(mode: ThemeMode) {
     let v = match mode {
-        ThemeMode::Dark => 0,
-        ThemeMode::Light => 1,
+        ThemeMode::System => 0,
+        ThemeMode::Dark => 1,
+        ThemeMode::Light => 2,
     };
     THEME_MODE.store(v, Ordering::Relaxed);
 }
 
 pub fn current_mode() -> ThemeMode {
-    if THEME_MODE.load(Ordering::Relaxed) == 1 {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Dark
+    match THEME_MODE.load(Ordering::Relaxed) {
+        1 => ThemeMode::Dark,
+        2 => ThemeMode::Light,
+        _ => ThemeMode::System,
     }
 }
 
+pub fn is_light_appearance(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Light | WindowAppearance::VibrantLight
+    )
+}
+
+pub fn set_system_appearance(appearance: WindowAppearance) {
+    SYSTEM_IS_LIGHT.store(is_light_appearance(appearance), Ordering::Relaxed);
+}
+
+pub fn resolve_is_light(mode: ThemeMode, system_is_light: bool) -> bool {
+    match mode {
+        ThemeMode::Dark => false,
+        ThemeMode::Light => true,
+        ThemeMode::System => system_is_light,
+    }
+}
+
+pub fn is_light() -> bool {
+    resolve_is_light(current_mode(), SYSTEM_IS_LIGHT.load(Ordering::Relaxed))
+}
+
 pub fn palette() -> ThemePalette {
-    match current_mode() {
-        ThemeMode::Dark => ThemePalette::dark(),
-        ThemeMode::Light => ThemePalette::light(),
+    if is_light() {
+        ThemePalette::light()
+    } else {
+        ThemePalette::dark()
     }
 }
 
@@ -141,15 +167,39 @@ pub const SCOPE_PALETTE: [u32; 6] = [
 ];
 
 pub fn scope_palette() -> [u32; 6] {
-    match current_mode() {
-        ThemeMode::Dark => SCOPE_PALETTE,
-        ThemeMode::Light => [
+    if is_light() {
+        [
             0x0284c7, // sky
             0xd97706, // amber
             0x15803d, // green
             0x7c3aed, // violet
             0xe11d48, // rose
             0x0f766e, // teal
-        ],
+        ]
+    } else {
+        SCOPE_PALETTE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_window_appearance_variants() {
+        assert!(is_light_appearance(WindowAppearance::Light));
+        assert!(is_light_appearance(WindowAppearance::VibrantLight));
+        assert!(!is_light_appearance(WindowAppearance::Dark));
+        assert!(!is_light_appearance(WindowAppearance::VibrantDark));
+    }
+
+    #[test]
+    fn resolves_theme_mode_with_system_fallback() {
+        assert!(!resolve_is_light(ThemeMode::Dark, false));
+        assert!(!resolve_is_light(ThemeMode::Dark, true));
+        assert!(resolve_is_light(ThemeMode::Light, false));
+        assert!(resolve_is_light(ThemeMode::Light, true));
+        assert!(!resolve_is_light(ThemeMode::System, false));
+        assert!(resolve_is_light(ThemeMode::System, true));
     }
 }
