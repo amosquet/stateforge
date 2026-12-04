@@ -11,11 +11,9 @@ fn main() {
         match target_env.as_str() {
             "msvc" => {
                 println!("cargo::rustc-link-arg-bins=/STACK:{STACK_SIZE}");
-                println!("cargo::rustc-link-arg-tests=/STACK:{STACK_SIZE}");
             }
             "gnu" => {
                 println!("cargo::rustc-link-arg-bins=-Wl,--stack,{STACK_SIZE}");
-                println!("cargo::rustc-link-arg-tests=-Wl,--stack,{STACK_SIZE}");
             }
             _ => {}
         }
