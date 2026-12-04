@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_SETTINGS_PATH: &str = "stateflow_settings.json";
+pub const DEFAULT_SETTINGS_PATH: &str = "stateforge_settings.json";
 
 pub fn default_settings_path() -> PathBuf {
     #[cfg(target_os = "macos")]
@@ -10,7 +10,7 @@ pub fn default_settings_path() -> PathBuf {
         let dir = PathBuf::from(home)
             .join("Library")
             .join("Application Support")
-            .join("stateflow");
+            .join("stateforge");
         return dir.join("settings.json");
     }
 
@@ -18,12 +18,12 @@ pub fn default_settings_path() -> PathBuf {
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
             if !appdata.trim().is_empty() {
-                return PathBuf::from(appdata).join("stateflow").join("settings.json");
+                return PathBuf::from(appdata).join("stateforge").join("settings.json");
             }
         }
         if let Ok(profile) = std::env::var("USERPROFILE") {
             if !profile.trim().is_empty() {
-                return PathBuf::from(profile).join(".stateflow").join("settings.json");
+                return PathBuf::from(profile).join(".stateforge").join("settings.json");
             }
         }
     }
@@ -32,14 +32,14 @@ pub fn default_settings_path() -> PathBuf {
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg).join("stateflow").join("settings.json");
+                return PathBuf::from(xdg).join("stateforge").join("settings.json");
             }
         }
         if let Ok(home) = std::env::var("HOME") {
             if !home.trim().is_empty() {
                 return PathBuf::from(home)
                     .join(".config")
-                    .join("stateflow")
+                    .join("stateforge")
                     .join("settings.json");
             }
         }
@@ -303,7 +303,7 @@ impl Default for AppSettings {
             auto_reset_on_edit: false,
             default_code_lang: DefaultCodeLang::C99,
             export_dir: "generated".to_string(),
-            chart_file_path: "stateflow_chart.sf.json".to_string(),
+            chart_file_path: "stateforge_chart.sf.json".to_string(),
         }
     }
 }

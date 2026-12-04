@@ -2,7 +2,7 @@ use gpui::{
     Context, CursorStyle, Div, ElementId, Entity, FontWeight, Stateful, Window, div, prelude::*,
     px,
 };
-use stateflow::settings::{
+use stateforge::settings::{
     AppSettings, DefaultCodeLang, KeymapPreset, ShortcutAction, ThemeMode, display_keystroke,
     primary_mod_label,
 };

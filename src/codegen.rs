@@ -2091,7 +2091,7 @@ pub fn generate_c(chart: &Chart) -> String {
     let ev_arr_len = n_events.max(1);
 
     let mut out = String::new();
-    let _ = writeln!(out, "/* Auto-generated C99 Stateflow code for {} */", chart.name);
+    let _ = writeln!(out, "/* Auto-generated C99 StateForge code for {} */", chart.name);
     let _ = writeln!(out, "#include <stdbool.h>");
     let _ = writeln!(out, "#include <stdint.h>");
     let _ = writeln!(out, "#include <math.h>\n");
@@ -3422,7 +3422,7 @@ pub fn generate_rust(chart: &Chart) -> String {
     let ev_arr_len = n_events.max(1);
 
     let mut out = String::new();
-    let _ = writeln!(out, "// Auto-generated Rust Stateflow module for {}", chart.name);
+    let _ = writeln!(out, "// Auto-generated Rust StateForge module for {}", chart.name);
     let _ = writeln!(
         out,
         "#![allow(dead_code, non_camel_case_types, unused_variables, unused_parens, unused_mut)]\n"

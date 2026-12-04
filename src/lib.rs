@@ -230,7 +230,7 @@ mod tests {
         settings.max_scope_samples = 150;
 
         let path = std::env::temp_dir().join(format!(
-            "stateflow_test_settings_{}.json",
+            "stateforge_test_settings_{}.json",
             std::process::id()
         ));
         settings.save_to(&path).expect("save settings");

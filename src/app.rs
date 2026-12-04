@@ -7,13 +7,13 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, ScrollWheelEvent, Task,
     Window, actions, div, prelude::*, px,
 };
-use stateflow::export::{export_mermaid, export_scxml, export_slx_file, export_svg, import_slx_file};
-use stateflow::harness::{ScenarioReport, run_all_scenarios, run_scenario};
-use stateflow::settings::{
+use stateforge::export::{export_mermaid, export_scxml, export_slx_file, export_svg, import_slx_file};
+use stateforge::harness::{ScenarioReport, run_all_scenarios, run_scenario};
+use stateforge::settings::{
     AppSettings, CustomKeymap, DefaultCodeLang, KeymapPreset, ShortcutAction, ThemeMode,
     canonicalize_binding, display_keystroke, primary_mod_label,
 };
-use stateflow::sim::BreakpointHit;
+use stateforge::sim::BreakpointHit;
 
 use crate::diagnostics::{DiagTarget, Diagnostic, Severity, analyze_chart};
 use crate::model::{
@@ -43,7 +43,7 @@ use crate::ui::text_input::{TextInput, TextInputEvent};
 use crate::ui::theme;
 
 actions!(
-    stateflow_menu,
+    stateforge_menu,
     [
         OpenSettings,
         QuitApp,
@@ -136,7 +136,7 @@ impl SimSpeed {
     }
 }
 
-pub struct StateflowApp {
+pub struct StateForgeApp {
     chart: Chart,
     sim: SimState,
     settings: AppSettings,
@@ -177,13 +177,13 @@ pub struct StateflowApp {
     pending_focus_find: bool,
 }
 
-impl Focusable for StateflowApp {
+impl Focusable for StateForgeApp {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.root_focus.clone()
     }
 }
 
-impl StateflowApp {
+impl StateForgeApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root_focus = cx.focus_handle();
         window.focus(&root_focus);
@@ -793,7 +793,7 @@ impl StateflowApp {
     fn save_chart_json(&mut self, cx: &mut Context<Self>) {
         let path_str = self.settings.chart_file_path.trim().to_string();
         let path = if path_str.is_empty() {
-            PathBuf::from("stateflow_chart.sf.json")
+            PathBuf::from("stateforge_chart.sf.json")
         } else {
             PathBuf::from(path_str)
         };
@@ -854,7 +854,7 @@ impl StateflowApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open Stateflow Chart (.sf.json)".into()),
+            prompt: Some("Open StateForge Chart (.sf.json)".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -873,7 +873,7 @@ impl StateflowApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import Simulink Stateflow (.slx)".into()),
+            prompt: Some("Import Simulink .slx Chart".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -2223,7 +2223,7 @@ impl StateflowApp {
     }
 }
 
-impl StateflowApp {
+impl StateForgeApp {
     fn open_or_focus_settings(&mut self, cx: &mut Context<Self>) {
         let existing = self.settings_window;
         let initial_settings = self.settings.clone();
@@ -2246,7 +2246,7 @@ impl StateflowApp {
                 gpui::WindowOptions {
                     window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
                     titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Stateflow Settings".into()),
+                        title: Some("StateForge Settings".into()),
                         ..Default::default()
                     }),
                     focus: true,
@@ -2270,7 +2270,7 @@ impl StateflowApp {
 }
 
 pub struct SettingsWindow {
-    app: gpui::WeakEntity<StateflowApp>,
+    app: gpui::WeakEntity<StateForgeApp>,
     settings: AppSettings,
     category: SettingsCategory,
     capturing_shortcut: Option<ShortcutAction>,
@@ -2287,7 +2287,7 @@ impl gpui::Focusable for SettingsWindow {
 
 impl SettingsWindow {
     pub fn new(
-        app_entity: gpui::Entity<StateflowApp>,
+        app_entity: gpui::Entity<StateForgeApp>,
         initial_settings: AppSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2297,7 +2297,7 @@ impl SettingsWindow {
 
         let export_dir = cx.new(|cx| TextInput::new(cx, "generated", false, true));
         let chart_file_path =
-            cx.new(|cx| TextInput::new(cx, "stateflow_chart.sf.json", false, true));
+            cx.new(|cx| TextInput::new(cx, "stateforge_chart.sf.json", false, true));
         export_dir.update(cx, |i, cx| {
             i.set_text_silent(initial_settings.export_dir.clone(), cx);
         });
@@ -2376,7 +2376,7 @@ impl SettingsWindow {
     fn update_app_settings(
         &mut self,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&mut StateflowApp),
+        f: impl FnOnce(&mut StateForgeApp),
     ) {
         if let Ok(updated) = self.app.update(cx, |app, cx| {
             f(app);
@@ -2555,7 +2555,7 @@ impl SettingsActions for SettingsWindow {
     fn export_settings_json(&mut self, cx: &mut Context<Self>) {
         let settings = self.settings.clone();
         let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let rx = cx.prompt_for_new_path(&dir, Some("stateflow_settings.json"));
+        let rx = cx.prompt_for_new_path(&dir, Some("stateforge_settings.json"));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 let msg = match settings.save_to(&path) {
@@ -2580,7 +2580,7 @@ impl SettingsActions for SettingsWindow {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import Stateflow Settings (.json)".into()),
+            prompt: Some("Import StateForge Settings (.json)".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -2652,7 +2652,7 @@ impl Render for SettingsWindow {
                         cx.stop_propagation();
                         return;
                     }
-                    if let Some(ks) = StateflowApp::normalize_keystroke(ev) {
+                    if let Some(ks) = StateForgeApp::normalize_keystroke(ev) {
                         this.capturing_shortcut = None;
                         this.update_app_settings(cx, |app| {
                             app.settings.custom_keymap.set(action, ks);
@@ -2679,7 +2679,7 @@ impl Render for SettingsWindow {
     }
 }
 
-impl InspectorActions for StateflowApp {
+impl InspectorActions for StateForgeApp {
     fn set_chart_decomp(&mut self, decomp: Decomposition, cx: &mut Context<Self>) {
         self.push_undo();
         self.chart.decomposition = decomp;
@@ -3080,7 +3080,7 @@ impl InspectorActions for StateflowApp {
     }
 }
 
-impl TableActions for StateflowApp {
+impl TableActions for StateForgeApp {
     fn jump_to_state(&mut self, id: StateId, cx: &mut Context<Self>) {
         self.active_tab = WorkspaceTab::Chart;
         self.select(Selection::State(id), cx);
@@ -3317,7 +3317,7 @@ impl TableActions for StateflowApp {
     }
 }
 
-impl HarnessActions for StateflowApp {
+impl HarnessActions for StateForgeApp {
     fn select_scenario(&mut self, id: u64, cx: &mut Context<Self>) {
         self.selected_scenario = Some(id);
         if let Some(sc) = self.chart.scenarios.iter().find(|s| s.id == id) {
@@ -3516,7 +3516,7 @@ impl FindItem {
     }
 }
 
-impl StateflowApp {
+impl StateForgeApp {
     fn find_matches(&self, query: &str) -> Vec<FindItem> {
         let q = query.trim().to_lowercase();
         let matches_q = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
@@ -3630,7 +3630,7 @@ impl StateflowApp {
                     ("Export Mermaid...", String::new(), 6),
                     ("Export Generated Code", format!("{}+E", m), 7),
                     ("Settings...", format!("{}+,", m), 8),
-                    ("Quit Stateflow", format!("{}+Q", m), 9),
+                    ("Quit StateForge", format!("{}+Q", m), 9),
                 ],
             ),
             (
@@ -3921,7 +3921,7 @@ impl StateflowApp {
     }
 }
 
-impl Render for StateflowApp {
+impl Render for StateForgeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_focus_canvas {
             self.pending_focus_canvas = false;

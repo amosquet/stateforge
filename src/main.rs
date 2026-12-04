@@ -7,13 +7,13 @@ use gpui::{
     App, Application, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions, prelude::*,
     px, size,
 };
-use stateflow::{codegen, diagnostics, lang, model, presets, sim};
+use stateforge::{codegen, diagnostics, lang, model, presets, sim};
 
 use crate::app::{
     AlignLeftAction, AlignTopAction, AutoLayoutAction, CopySelection, DeleteSelectionAction,
     DuplicateSelection, ExportCode, ExportMermaid, ExportScxml, ExportSlx, ExportSvg, FindAction,
     FitView, ImportSlx, LoadChart, NewBlankChart, OpenSettings, PasteSelection, QuitApp,
-    RedoAction, ResetSim, SaveAsChart, SaveChart, StateflowApp, StepBackSim, StepSim,
+    RedoAction, ResetSim, SaveAsChart, SaveChart, StateForgeApp, StepBackSim, StepSim,
     ToggleCoverage, ToggleDrawer, ToggleMinimap, ToggleRunSim, UndoAction, ZoomIn, ZoomOut,
 };
 use crate::ui::text_input::register_text_input_keybindings;
@@ -74,19 +74,19 @@ fn main() {
         {
             file_items.push(MenuItem::separator());
             file_items.push(MenuItem::action("Settings...", OpenSettings));
-            file_items.push(MenuItem::action("Quit Stateflow", QuitApp));
+            file_items.push(MenuItem::action("Quit StateForge", QuitApp));
         }
 
         let mut menus = Vec::new();
         #[cfg(target_os = "macos")]
         menus.push(Menu {
-            name: "Stateflow".into(),
+            name: "StateForge".into(),
             items: vec![
                 MenuItem::action("Settings...", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action("Quit Stateflow", QuitApp),
+                MenuItem::action("Quit StateForge", QuitApp),
             ],
         });
         menus.push(Menu {
@@ -141,13 +141,13 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Stateflow".into()),
+                        title: Some("StateForge".into()),
                         ..Default::default()
                     }),
                     focus: true,
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| StateflowApp::new(window, cx)),
+                |window, cx| cx.new(|cx| StateForgeApp::new(window, cx)),
             )
             .unwrap();
         let main_window_id = main_window.window_id();

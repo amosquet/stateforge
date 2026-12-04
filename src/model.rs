@@ -837,7 +837,7 @@ impl Chart {
     pub fn blank() -> Self {
         Self {
             name: "Untitled_Chart".to_string(),
-            description: "Blank Stateflow chart".to_string(),
+            description: "Blank StateForge chart".to_string(),
             decomposition: Decomposition::Exclusive,
             next_id: 1,
             ..Default::default()

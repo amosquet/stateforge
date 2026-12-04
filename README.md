@@ -1,6 +1,6 @@
-# Stateflow
+# StateForge
 
-Stateflow Studio is a native desktop statechart editor, simulator, and code generator built in Rust with [GPUI](https://www.gpui.rs/).
+StateForge is a native desktop statechart editor, simulator, and code generator built in Rust with [GPUI](https://www.gpui.rs/).
 
 A few years ago at an internship I was asked to recreate MathWorks Stateflow, I had two weeks and I used Python. It was a little janky and was only meant to view and create flows, it couldn't simulate. So I decided to remake it but also have it be capable of simulations, and of course make it open source.
 
@@ -48,9 +48,13 @@ No extra system packages are required beyond a working Rust toolchain and platfo
 # Build all targets
 cargo build --all-targets
 
-# Run Stateflow Studio
+# Run StateForge
 cargo run
 
 # Run the test suite
 cargo test
 ```
+
+## Disclaimer
+
+StateForge is an independent open-source project and is not affiliated with, endorsed by, or sponsored by The MathWorks, Inc. MATLAB, Simulink, and Stateflow are registered trademarks of The MathWorks, Inc.

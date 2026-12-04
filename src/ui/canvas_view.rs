@@ -7,7 +7,7 @@ use gpui::{
     TextRun, Window, canvas, fill, point, prelude::*, px, quad, size,
 };
 
-use stateflow::settings::AppSettings;
+use stateforge::settings::AppSettings;
 
 use crate::model::{
     Chart, Decomposition, Endpoint, JunctionId, JunctionKind, NoteId, NoteNode, Rect, StateId,

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use gpui::{Context, Entity, div, prelude::*, px};
-use stateflow::harness::ScenarioReport;
+use stateforge::harness::ScenarioReport;
 
 use crate::model::Chart;
 use crate::ui::text_input::TextInput;

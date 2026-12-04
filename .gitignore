@@ -6,3 +6,5 @@ generated/
 *.swp
 stateflow_settings.json
 stateflow_chart.sf.json
+stateforge_settings.json
+stateforge_chart.sf.json
