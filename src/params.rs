@@ -802,6 +802,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_verbose_simulink_parameter_style_from_real_projects() {
+        // Mirrors mathworks/Simscape-Medical-Ventilator controlParams.m
+        let src = "inhaleValveMax = Simulink.Parameter;\r\n\
+            inhaleValveMax.Value = 0.4;\r\n\
+            inhaleValveMax.CoderInfo.StorageClass = 'Auto';\r\n\
+            inhaleValveMax.Description = 'Maximum inhale valve opening command';\r\n\
+            inhaleValveMax.DataType = 'auto';\r\n\
+            inhaleValveMax.Min = [];\r\n\
+            inhaleValveMax.Max = [];\r\n\
+            inhaleValveMax.DocUnits = '';\r\n\
+            deltaDriftClosed = Simulink.Parameter;\r\n\
+            deltaDriftClosed.Value = 0.1; \r\n";
+        let params = parse_matlab_params(src);
+        let by_name: HashMap<_, _> = params.iter().map(|p| (p.name.as_str(), p)).collect();
+        assert_eq!(by_name["inhaleValveMax"].value, Value::Float(0.4));
+        assert_eq!(by_name["inhaleValveMax"].min, None);
+        assert_eq!(by_name["deltaDriftClosed"].value, Value::Float(0.1));
+    }
+
+    #[test]
     fn applies_params_to_chart_and_companion_m_files() {
         let mut chart = Chart::blank();
         chart.symbols.push(Symbol {

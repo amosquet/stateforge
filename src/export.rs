@@ -1036,12 +1036,19 @@ fn emit_slx_children(
         })
         .collect();
 
+    let child_notes: Vec<&NoteNode> = chart
+        .notes
+        .iter()
+        .filter(|n| n.parent == parent)
+        .collect();
+
     let has_data_or_events =
         parent.is_none() && (!chart.symbols.is_empty() || !chart.events.is_empty());
 
     if child_states.is_empty()
         && child_junctions.is_empty()
         && child_transitions.is_empty()
+        && child_notes.is_empty()
         && !has_data_or_events
     {
         return;
@@ -1090,6 +1097,25 @@ fn emit_slx_children(
         );
 
         emit_slx_children(chart, Some(st.id), ssid_map, next_ssid, indent + 2, out);
+        let _ = writeln!(out, "{}</state>", c_pad);
+    }
+
+    for note in child_notes {
+        let nid = *next_ssid;
+        *next_ssid += 1;
+        let _ = writeln!(out, "{}<state SSID=\"{}\">", c_pad, nid);
+        let _ = writeln!(
+            out,
+            "{}<P Name=\"labelString\">{}</P>",
+            p_pad,
+            xml_escape(&note.text)
+        );
+        let _ = writeln!(
+            out,
+            "{}<P Name=\"position\">[{:.1} {:.1} {:.1} {:.1}]</P>",
+            p_pad, note.rect.x, note.rect.y, note.rect.w, note.rect.h
+        );
+        let _ = writeln!(out, "{}<P Name=\"type\">GROUP_STATE</P>", p_pad);
         let _ = writeln!(out, "{}</state>", c_pad);
     }
 
@@ -1204,50 +1230,90 @@ fn emit_slx_children(
     let _ = writeln!(out, "{}</Children>", pad);
 }
 
-/// Generates Simulink `simulink/stateflow.xml` and packages it into a valid `.slx` ZIP archive.
-pub fn export_slx_bytes(chart: &Chart) -> Vec<u8> {
+fn emit_slx_chart(chart: &Chart, next_ssid: &mut u64, indent: usize, xml: &mut String) {
+    let pad = "  ".repeat(indent);
+    let p_pad = "  ".repeat(indent + 1);
     let mut ssid_map: HashMap<Endpoint, u64> = HashMap::new();
-    let mut next_ssid = 1u64;
 
-    let chart_ssid = next_ssid;
-    next_ssid += 1;
+    let chart_ssid = *next_ssid;
+    *next_ssid += 1;
 
     for st in &chart.states {
-        ssid_map.insert(Endpoint::State(st.id), next_ssid);
-        next_ssid += 1;
+        ssid_map.insert(Endpoint::State(st.id), *next_ssid);
+        *next_ssid += 1;
     }
     for j in &chart.junctions {
-        ssid_map.insert(Endpoint::Junction(j.id), next_ssid);
-        next_ssid += 1;
+        ssid_map.insert(Endpoint::Junction(j.id), *next_ssid);
+        *next_ssid += 1;
     }
 
-    let mut xml = String::with_capacity(4096);
-    let _ = writeln!(xml, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-    let _ = writeln!(xml, "<Stateflow>");
     let _ = writeln!(
         xml,
-        "  <chart SSID=\"{}\" name=\"{}\">",
+        "{}<chart SSID=\"{}\" id=\"{}\" name=\"{}\">",
+        pad,
+        chart_ssid,
         chart_ssid,
         xml_escape(&chart.name)
     );
     let _ = writeln!(
         xml,
-        "    <P Name=\"decomposition\">{}</P>",
+        "{}<P Name=\"name\">{}</P>",
+        p_pad,
+        xml_escape(&chart.name)
+    );
+    let _ = writeln!(
+        xml,
+        "{}<P Name=\"decomposition\">{}</P>",
+        p_pad,
         slx_decomposition_str(chart.decomposition)
     );
 
-    emit_slx_children(chart, None, &ssid_map, &mut next_ssid, 2, &mut xml);
+    emit_slx_children(chart, None, &ssid_map, next_ssid, indent + 1, xml);
 
-    let _ = writeln!(xml, "  </chart>");
+    let _ = writeln!(xml, "{}</chart>", pad);
+}
+
+/// Generates Simulink `simulink/stateflow.xml` containing all provided charts and packages
+/// it into a `.slx` ZIP archive.
+pub fn export_slx_all_bytes(charts: &[&Chart]) -> Vec<u8> {
+    let mut next_ssid = 1u64;
+    let machine_id = next_ssid;
+    next_ssid += 1;
+
+    let mut xml = String::with_capacity(4096 * charts.len().max(1));
+    let _ = writeln!(xml, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    let _ = writeln!(xml, "<Stateflow>");
+    let _ = writeln!(xml, "  <machine id=\"{}\">", machine_id);
+    let _ = writeln!(xml, "    <Children>");
+
+    for chart in charts {
+        emit_slx_chart(chart, &mut next_ssid, 3, &mut xml);
+    }
+
+    let _ = writeln!(xml, "    </Children>");
+    let _ = writeln!(xml, "  </machine>");
     let _ = writeln!(xml, "</Stateflow>");
 
     build_synthetic_slx_bytes(&xml)
 }
 
+/// Writes a `.slx` ZIP archive containing all provided charts in `simulink/stateflow.xml`.
+pub fn export_slx_all_file(charts: &[&Chart], path: &Path) -> Result<(), String> {
+    if charts.is_empty() {
+        return Err("No charts selected for .slx export".to_string());
+    }
+    let bytes = export_slx_all_bytes(charts);
+    std::fs::write(path, bytes).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+}
+
+/// Generates Simulink `simulink/stateflow.xml` and packages it into a valid `.slx` ZIP archive.
+pub fn export_slx_bytes(chart: &Chart) -> Vec<u8> {
+    export_slx_all_bytes(&[chart])
+}
+
 /// Writes a `.slx` ZIP archive containing `simulink/stateflow.xml` to `path`.
 pub fn export_slx_file(chart: &Chart, path: &Path) -> Result<(), String> {
-    let bytes = export_slx_bytes(chart);
-    std::fs::write(path, bytes).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+    export_slx_all_file(&[chart], path)
 }
 
 // ============================================================================
@@ -1745,5 +1811,37 @@ mod tests {
         assert_eq!(charts[0].states.len(), 1);
         assert_eq!(charts[1].name, "ChartBeta");
         assert_eq!(charts[1].states.len(), 2);
+    }
+
+    #[test]
+    fn exports_and_reimports_multiple_charts_in_single_slx() {
+        use crate::presets::{hvac_thermostat, traffic_light};
+
+        let mut hvac = hvac_thermostat();
+        let note_id = hvac.alloc_id();
+        hvac.notes.push(NoteNode {
+            id: note_id,
+            parent: None,
+            rect: crate::model::Rect::new(20.0, 20.0, 180.0, 50.0),
+            text: "Control note".to_string(),
+            color: 0x2a2518ff,
+        });
+        let traffic = traffic_light();
+
+        let slx = export_slx_all_bytes(&[&hvac, &traffic]);
+        let imported = import_slx_all_bytes(&slx).expect("should import multi-chart SLX");
+
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].name, hvac.name);
+        assert_eq!(imported[0].states.len(), hvac.states.len());
+        assert_eq!(imported[0].transitions.len(), hvac.transitions.len());
+        assert_eq!(imported[0].symbols.len(), hvac.symbols.len());
+        assert_eq!(imported[0].notes.len(), hvac.notes.len());
+        assert!(imported[0].notes.iter().any(|n| n.text == "Control note"));
+
+        assert_eq!(imported[1].name, traffic.name);
+        assert_eq!(imported[1].states.len(), traffic.states.len());
+        assert_eq!(imported[1].transitions.len(), traffic.transitions.len());
+        assert_eq!(imported[1].junctions.len(), traffic.junctions.len());
     }
 }

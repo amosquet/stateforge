@@ -10,7 +10,7 @@ use gpui::{
     ScrollWheelEvent, Task, Window, actions, div, prelude::*, px,
 };
 use stateforge::export::{
-    export_mermaid, export_scxml, export_slx_file, export_svg, import_slx_all_file,
+    export_mermaid, export_scxml, export_slx_all_file, export_svg, import_slx_all_file,
 };
 use stateforge::harness::{ScenarioReport, run_all_scenarios, run_scenario};
 use stateforge::history::{
@@ -408,6 +408,7 @@ pub struct StateForgeApp {
     history_open: bool,
     history_entries: Vec<SnapshotEntry>,
     history_diff: Option<(String, String, ChartDiff)>,
+    slx_export_picker: Option<HashSet<u64>>,
     onboarding: OnboardingState,
     autosave_dirty: bool,
     autosave_task: Option<Task<()>>,
@@ -898,6 +899,7 @@ impl StateForgeApp {
             history_open: false,
             history_entries: Vec::new(),
             history_diff: None,
+            slx_export_picker: None,
             onboarding,
             autosave_dirty: false,
             autosave_task: None,
@@ -1901,14 +1903,78 @@ impl StateForgeApp {
     }
 
     fn prompt_export_slx(&mut self, cx: &mut Context<Self>) {
+        if self.docs.len() <= 1 {
+            let ids: HashSet<u64> = self.docs.iter().map(|s| s.id).collect();
+            self.prompt_export_slx_for_slots(ids, cx);
+            return;
+        }
+        // Default selection: all non-empty tabs, or the active tab if all are empty.
+        let mut selected: HashSet<u64> = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let c = if i == self.active_doc_idx {
+                    &self.chart
+                } else {
+                    &slot.inactive.as_deref()?.chart
+                };
+                (!c.states.is_empty() || !c.transitions.is_empty() || !c.symbols.is_empty())
+                    .then_some(slot.id)
+            })
+            .collect();
+        if selected.is_empty() {
+            if let Some(slot) = self.docs.get(self.active_doc_idx) {
+                selected.insert(slot.id);
+            }
+        }
+        self.slx_export_picker = Some(selected);
+        cx.notify();
+    }
+
+    fn prompt_export_slx_for_slots(&mut self, selected_ids: HashSet<u64>, cx: &mut Context<Self>) {
+        let selected_charts: Vec<Chart> = self
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| selected_ids.contains(&slot.id))
+            .filter_map(|(i, slot)| {
+                if i == self.active_doc_idx {
+                    Some(self.chart.clone())
+                } else {
+                    slot.inactive.as_deref().map(|d| d.chart.clone())
+                }
+            })
+            .collect();
+        if selected_charts.is_empty() {
+            self.status_banner = Some("Select at least one chart to export".to_string());
+            cx.notify();
+            return;
+        }
+        self.slx_export_picker = None;
         let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let suggested = format!("{}.slx", crate::codegen::sanitize_filename(&self.chart.name));
+        let suggested = if selected_charts.len() == 1 {
+            format!(
+                "{}.slx",
+                crate::codegen::sanitize_filename(&selected_charts[0].name)
+            )
+        } else {
+            "stateforge_charts.slx".to_string()
+        };
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    match export_slx_file(&app.chart, &path) {
-                        Ok(_) => app.status_banner = Some(format!("Exported {}", path.display())),
+                    let refs: Vec<&Chart> = selected_charts.iter().collect();
+                    match export_slx_all_file(&refs, &path) {
+                        Ok(_) => {
+                            let n = refs.len();
+                            app.status_banner = Some(if n == 1 {
+                                format!("Exported {}", path.display())
+                            } else {
+                                format!("Exported {} charts to {}", n, path.display())
+                            });
+                        }
                         Err(e) => app.status_banner = Some(format!("SLX export error: {}", e)),
                     }
                     cx.notify();
@@ -7190,6 +7256,296 @@ impl Render for StateForgeApp {
             )
         });
 
+        let slx_picker_overlay_el = self.slx_export_picker.as_ref().map(|selected| {
+            let mut list = div()
+                .id("slx-picker-scroll")
+                .flex()
+                .flex_col()
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .gap_1();
+
+            for (idx, slot) in self.docs.iter().enumerate() {
+                let slot_id = slot.id;
+                let checked = selected.contains(&slot_id);
+                let chart_ref = if idx == self.active_doc_idx {
+                    Some(&self.chart)
+                } else {
+                    slot.inactive.as_deref().map(|d| &d.chart)
+                };
+                let (title, meta) = if let Some(c) = chart_ref {
+                    let name = if c.name.trim().is_empty() {
+                        "Untitled".to_string()
+                    } else {
+                        c.name.clone()
+                    };
+                    (
+                        name,
+                        format!(
+                            "{} states · {} transitions",
+                            c.states.len(),
+                            c.transitions.len()
+                        ),
+                    )
+                } else {
+                    (self.tab_title(idx), String::new())
+                };
+                let is_active_tab = idx == self.active_doc_idx;
+                list = list.child(
+                    div()
+                        .id(("slx-pick-row", slot_id as usize))
+                        .px_2()
+                        .py(px(6.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .bg(if checked {
+                            theme::hsla_alpha(p.accent_blue, 0.14)
+                        } else {
+                            theme::c(p.bg_elevated)
+                        })
+                        .border_1()
+                        .border_color(if checked {
+                            theme::c(p.accent_blue)
+                        } else {
+                            theme::c(p.border_subtle)
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(ref mut set) = this.slx_export_picker {
+                                if !set.remove(&slot_id) {
+                                    set.insert(slot_id);
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .rounded_sm()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .bg(if checked {
+                                            theme::c(p.accent_blue)
+                                        } else {
+                                            theme::c(p.bg_app)
+                                        })
+                                        .border_1()
+                                        .border_color(if checked {
+                                            theme::c(p.accent_blue)
+                                        } else {
+                                            theme::c(p.border_strong)
+                                        })
+                                        .text_color(theme::c(p.bg_app))
+                                        .child(if checked { "✓" } else { "" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::c(p.text_primary))
+                                        .child(title),
+                                )
+                                .children(is_active_tab.then(|| {
+                                    div()
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .bg(theme::hsla_alpha(p.accent_blue, 0.16))
+                                        .text_color(theme::c(p.accent_blue))
+                                        .child("current")
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::c(p.text_muted))
+                                .child(meta),
+                        ),
+                );
+            }
+
+            let sel_count = selected.len();
+            let selected_clone = selected.clone();
+            div()
+                .id("sf-slx-picker-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(theme::hsla_alpha(0x000000, 0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.slx_export_picker = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.slx_export_picker = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .id("sf-slx-picker-modal")
+                        .w(px(460.0))
+                        .p_4()
+                        .rounded_lg()
+                        .bg(theme::c(p.bg_panel))
+                        .border_1()
+                        .border_color(theme::c(p.border_strong))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::c(p.text_primary))
+                                        .child("Export Simulink .slx"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id("btn-slx-pick-all")
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(theme::c(p.bg_elevated))
+                                                .border_1()
+                                                .border_color(theme::c(p.border_subtle))
+                                                .text_color(theme::c(p.text_secondary))
+                                                .hover(|s| s.text_color(theme::c(p.text_primary)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let all: HashSet<u64> =
+                                                        this.docs.iter().map(|s| s.id).collect();
+                                                    this.slx_export_picker = Some(all);
+                                                    cx.notify();
+                                                }))
+                                                .child("All"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-slx-pick-current")
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .bg(theme::c(p.bg_elevated))
+                                                .border_1()
+                                                .border_color(theme::c(p.border_subtle))
+                                                .text_color(theme::c(p.text_secondary))
+                                                .hover(|s| s.text_color(theme::c(p.text_primary)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let mut one = HashSet::new();
+                                                    if let Some(slot) =
+                                                        this.docs.get(this.active_doc_idx)
+                                                    {
+                                                        one.insert(slot.id);
+                                                    }
+                                                    this.slx_export_picker = Some(one);
+                                                    cx.notify();
+                                                }))
+                                                .child("Current Only"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::c(p.text_secondary))
+                                .child("Select which open charts to bundle into the .slx file:"),
+                        )
+                        .child(list)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .pt_1()
+                                .child(
+                                    div()
+                                        .id("btn-slx-pick-cancel")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .bg(theme::c(p.bg_elevated))
+                                        .border_1()
+                                        .border_color(theme::c(p.border_subtle))
+                                        .text_color(theme::c(p.text_primary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.slx_export_picker = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-slx-pick-export")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .bg(if sel_count == 0 {
+                                            theme::c(p.bg_elevated)
+                                        } else {
+                                            theme::c(p.accent_blue)
+                                        })
+                                        .text_color(if sel_count == 0 {
+                                            theme::c(p.text_muted)
+                                        } else {
+                                            theme::c(p.bg_app)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.prompt_export_slx_for_slots(
+                                                selected_clone.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(format!(
+                                            "Export {} Chart{}...",
+                                            sel_count,
+                                            if sel_count == 1 { "" } else { "s" }
+                                        )),
+                                ),
+                        ),
+                )
+        });
+
         let onboarding_overlay_el = render_onboarding_overlay(&self.onboarding, p, cx);
 
         let left_pane = if self.left_pane_open {
@@ -7905,6 +8261,7 @@ impl Render for StateForgeApp {
             .children(find_overlay_el)
             .children(history_overlay_el)
             .children(close_confirm_overlay_el)
+            .children(slx_picker_overlay_el)
             .children(onboarding_overlay_el)
             .children(open_menu_overlay)
     }
