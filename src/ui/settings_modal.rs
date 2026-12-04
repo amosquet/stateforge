@@ -22,12 +22,15 @@ pub enum SettingsCategory {
 pub struct SettingsInputs {
     pub export_dir: Entity<TextInput>,
     pub chart_file_path: Entity<TextInput>,
+    pub auto_snapshot_mins: Entity<TextInput>,
 }
 
 pub trait SettingsActions: Sized + 'static {
+    fn save_settings(&mut self, cx: &mut Context<Self>);
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn set_settings_category(&mut self, cat: SettingsCategory, cx: &mut Context<Self>);
     fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>);
+    fn toggle_more_themes(&mut self, cx: &mut Context<Self>);
     fn set_keymap_preset(&mut self, preset: KeymapPreset, cx: &mut Context<Self>);
     fn start_capture_shortcut(
         &mut self,
@@ -168,9 +171,26 @@ fn nav_item(
 
 fn render_appearance_pane<V: SettingsActions>(
     settings: &AppSettings,
+    more_themes_open: bool,
     p: ThemePalette,
     cx: &mut Context<V>,
 ) -> Div {
+    let is_extra_theme = !matches!(
+        settings.theme,
+        ThemeMode::System | ThemeMode::Dark | ThemeMode::Light
+    );
+    let more_label = if is_extra_theme {
+        format!(
+            "{} {}",
+            settings.theme.label(),
+            if more_themes_open { "▴" } else { "▾" }
+        )
+    } else if more_themes_open {
+        "More ▴".to_string()
+    } else {
+        "More ▾".to_string()
+    };
+
     let theme_ctrl = div()
         .flex()
         .items_center()
@@ -196,7 +216,114 @@ fn render_appearance_pane<V: SettingsActions>(
                 p,
             )
             .on_click(cx.listener(|this, _, _, cx| this.set_theme_mode(ThemeMode::Light, cx))),
+        )
+        .child(
+            seg_btn(
+                "set-theme-more",
+                &more_label,
+                is_extra_theme || more_themes_open,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_more_themes(cx))),
         );
+
+    let extra_themes_tray = more_themes_open.then(|| {
+        let mut list = div()
+            .p_2()
+            .rounded_md()
+            .bg(theme::c(p.bg_app))
+            .border_1()
+            .border_color(theme::c(p.border_subtle))
+            .flex()
+            .flex_wrap()
+            .gap_2();
+
+        for (idx, &mode) in ThemeMode::ALL.iter().enumerate() {
+            if matches!(mode, ThemeMode::System | ThemeMode::Dark | ThemeMode::Light) {
+                continue;
+            }
+            let active = settings.theme == mode;
+            let sw = theme::palette_for(mode);
+            list = list.child(
+                div()
+                    .id(("set-theme-extra", idx))
+                    .px_2()
+                    .py(px(5.0))
+                    .rounded_md()
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(if active {
+                        theme::hsla_alpha(p.accent_blue, 0.18)
+                    } else {
+                        theme::c(p.bg_elevated)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme::c(p.accent_blue)
+                    } else {
+                        theme::c(p.border_subtle)
+                    })
+                    .hover(|s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(theme::hsla_alpha(p.accent_blue, 0.08))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_theme_mode(mode, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .p(px(3.0))
+                            .rounded_sm()
+                            .bg(theme::c(sw.bg_canvas))
+                            .border_1()
+                            .border_color(theme::c(sw.border_strong))
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme::c(sw.accent_blue)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme::c(sw.accent_parallel)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme::c(sw.accent_success)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                theme::c(p.accent_blue)
+                            } else {
+                                theme::c(p.text_primary)
+                            })
+                            .child(mode.label()),
+                    ),
+            );
+        }
+        list
+    });
 
     let animate_ctrl = div().child(
         toggle_btn("set-animate-active", settings.animate_active_states, p)
@@ -220,10 +347,11 @@ fn render_appearance_pane<V: SettingsActions>(
         .child(section_heading("Theme & Visuals", p))
         .child(setting_row(
             "Color Theme",
-            "Follow the system theme, or force dark or light mode",
+            "Follow system default, dark/light, or choose a preset palette",
             theme_ctrl,
             p,
         ))
+        .children(extra_themes_tray)
         .child(setting_row(
             "Animate Active States",
             "Highlight active states during simulation playback",
@@ -500,17 +628,26 @@ fn render_files_pane<V: SettingsActions>(
             .on_click(cx.listener(|this, _, _, cx| this.toggle_autosave(cx))),
     );
 
-    let mut snap_interval_ctrl = div().flex().items_center().gap_1();
-    for (idx, &(mins, label)) in [(0_u32, "Off"), (2, "2m"), (5, "5m"), (15, "15m")]
-        .iter()
-        .enumerate()
-    {
-        let active = settings.auto_snapshot_interval_mins == mins;
-        snap_interval_ctrl = snap_interval_ctrl.child(
-            seg_btn(("set-auto-snap", idx), label, active, p)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_auto_snapshot_interval(mins, cx))),
+    let snap_interval_ctrl = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            seg_btn(
+                "set-auto-snap-off",
+                "Off",
+                settings.auto_snapshot_interval_mins == 0,
+                p,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.set_auto_snapshot_interval(0, cx))),
+        )
+        .child(div().w(px(72.0)).child(inputs.auto_snapshot_mins.clone()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::c(p.text_muted))
+                .child("min (0 = off)"),
         );
-    }
 
     div()
         .flex()
@@ -847,6 +984,8 @@ fn shortcut_row(keys: &str, desc: &str, p: ThemePalette) -> Div {
 
 pub fn render_settings_window_content<V: SettingsActions>(
     settings: &AppSettings,
+    has_unsaved_changes: bool,
+    more_themes_open: bool,
     category: SettingsCategory,
     capturing_shortcut: Option<ShortcutAction>,
     inputs: &SettingsInputs,
@@ -882,7 +1021,7 @@ pub fn render_settings_window_content<V: SettingsActions>(
     }
 
     let right_content = match category {
-        SettingsCategory::Appearance => render_appearance_pane(settings, p, cx),
+        SettingsCategory::Appearance => render_appearance_pane(settings, more_themes_open, p, cx),
         SettingsCategory::Editor => render_editor_pane(settings, p, cx),
         SettingsCategory::Simulation => render_simulation_pane(settings, p, cx),
         SettingsCategory::Files => render_files_pane(settings, inputs, p, cx),
@@ -934,13 +1073,28 @@ pub fn render_settings_window_content<V: SettingsActions>(
                 .flex()
                 .items_center()
                 .gap_2()
+                .children(has_unsaved_changes.then(|| {
+                    div()
+                        .text_xs()
+                        .text_color(theme::c(p.accent_warning))
+                        .child("Unsaved changes")
+                }))
                 .child(
                     seg_btn("settings-reset-defaults", "Reset Defaults", false, p)
                         .on_click(cx.listener(|this, _, _, cx| this.reset_settings_defaults(cx))),
                 )
                 .child(
-                    seg_btn("settings-done-btn", "Close", true, p)
+                    seg_btn("settings-done-btn", "Close", false, p)
                         .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx))),
+                )
+                .child(
+                    seg_btn(
+                        "settings-save-btn",
+                        if has_unsaved_changes { "Save *" } else { "Save" },
+                        has_unsaved_changes,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
                 ),
         );
 

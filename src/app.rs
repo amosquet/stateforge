@@ -39,6 +39,10 @@ use crate::ui::canvas_view::{
 use crate::ui::codegen_view::{CodeLang, render_codegen_view};
 use crate::ui::harness_view::{HarnessActions, HarnessInputs, render_harness_view};
 use crate::ui::inspector::{InspectorActions, InspectorInputs, render_inspector};
+use crate::ui::onboarding::{
+    ONBOARDING_TOTAL_STEPS, OnboardingActions, OnboardingStartChoice, OnboardingState,
+    render_onboarding_overlay,
+};
 use crate::ui::scope::render_scope;
 use crate::ui::settings_modal::{
     SettingsActions, SettingsCategory, SettingsInputs, render_settings_window_content,
@@ -90,6 +94,7 @@ actions!(
         ToggleLeftPane,
         ToggleRightPane,
         ToggleDrawer,
+        OpenOnboarding,
     ]
 );
 
@@ -250,6 +255,8 @@ pub fn build_app_menus(recent_files: &[String]) -> Vec<Menu> {
             MenuItem::action("Toggle Left Palette", ToggleLeftPane),
             MenuItem::action("Toggle Right Inspector", ToggleRightPane),
             MenuItem::action("Toggle Bottom Drawer", ToggleDrawer),
+            MenuItem::separator(),
+            MenuItem::action("Welcome & Setup Guide...", OpenOnboarding),
         ],
     });
     menus
@@ -379,6 +386,7 @@ pub struct StateForgeApp {
     find_input: Entity<TextInput>,
     history_open: bool,
     history_entries: Vec<SnapshotEntry>,
+    onboarding: OnboardingState,
     autosave_dirty: bool,
     autosave_task: Option<Task<()>>,
     pending_focus_canvas: bool,
@@ -787,6 +795,12 @@ impl StateForgeApp {
             CodeLang::Rust => crate::codegen::generate_rust(&chart),
         };
 
+        let onboarding = if !settings.onboarding_completed {
+            OnboardingState::open_with(&settings)
+        } else {
+            OnboardingState::closed(&settings)
+        };
+
         let app = Self {
             docs,
             active_doc_idx,
@@ -860,6 +874,7 @@ impl StateForgeApp {
             find_input,
             history_open: false,
             history_entries: Vec::new(),
+            onboarding,
             autosave_dirty: false,
             autosave_task: None,
             pending_focus_canvas: false,
@@ -1289,15 +1304,19 @@ impl StateForgeApp {
             return;
         }
         let slot_id = self.docs[idx].id;
-        if self.tab_is_dirty(idx) && self.pending_close_tab != Some(slot_id) {
+        if self.tab_is_dirty(idx) {
             self.pending_close_tab = Some(slot_id);
-            self.status_banner = Some(
-                "Tab has unsaved changes — click × again to close, or Save first".to_string(),
-            );
             cx.notify();
             return;
         }
+        self.force_close_tab_by_id(slot_id, cx);
+    }
+
+    fn force_close_tab_by_id(&mut self, slot_id: u64, cx: &mut Context<Self>) {
         self.pending_close_tab = None;
+        let Some(idx) = self.docs.iter().position(|s| s.id == slot_id) else {
+            return;
+        };
 
         if self.docs.len() == 1 {
             if self.inline_edit.is_some() {
@@ -1331,6 +1350,38 @@ impl StateForgeApp {
         }
         self.persist_session_now(false);
         cx.notify();
+    }
+
+    fn save_and_close_tab(&mut self, slot_id: u64, cx: &mut Context<Self>) {
+        self.pending_close_tab = None;
+        let Some(idx) = self.docs.iter().position(|s| s.id == slot_id) else {
+            return;
+        };
+        if idx != self.active_doc_idx {
+            self.switch_to_tab(idx, cx);
+        }
+        if let Some(path) = self.current_file_path.clone() {
+            self.save_chart_to_path(path, cx);
+            if self.chart_rev == self.saved_chart_rev {
+                self.force_close_tab_by_id(slot_id, cx);
+            }
+        } else {
+            let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let suggested =
+                format!("{}.sf.json", crate::codegen::sanitize_filename(&self.chart.name));
+            let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(path))) = rx.await {
+                    let _ = this.update(cx, |app, cx| {
+                        app.save_chart_to_path(path, cx);
+                        if app.chart_rev == app.saved_chart_rev {
+                            app.force_close_tab_by_id(slot_id, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn commit_inline_edit(&mut self, cx: &mut Context<Self>) {
@@ -2990,7 +3041,9 @@ impl StateForgeApp {
 pub struct SettingsWindow {
     app: gpui::WeakEntity<StateForgeApp>,
     settings: AppSettings,
+    saved_settings: AppSettings,
     category: SettingsCategory,
+    more_themes_open: bool,
     capturing_shortcut: Option<ShortcutAction>,
     focus_handle: FocusHandle,
     inputs: SettingsInputs,
@@ -3026,105 +3079,127 @@ impl SettingsWindow {
         let export_dir = cx.new(|cx| TextInput::new(cx, "generated", false, true));
         let chart_file_path =
             cx.new(|cx| TextInput::new(cx, "stateforge_chart.sf.json", false, true));
+        let auto_snapshot_mins = cx.new(|cx| TextInput::new(cx, "0", false, true));
         export_dir.update(cx, |i, cx| {
             i.set_text_silent(initial_settings.export_dir.clone(), cx);
         });
         chart_file_path.update(cx, |i, cx| {
             i.set_text_silent(initial_settings.chart_file_path.clone(), cx);
         });
+        auto_snapshot_mins.update(cx, |i, cx| {
+            i.set_text_silent(initial_settings.auto_snapshot_interval_mins.to_string(), cx);
+        });
 
         let weak_app = app_entity.downgrade();
-        let weak_for_export = weak_app.clone();
         cx.subscribe(&export_dir, move |this, _, ev, cx| match ev {
             TextInputEvent::Changed(txt) => {
-                let txt = txt.clone();
                 this.settings.export_dir = txt.clone();
-                let _ = weak_for_export.update(cx, |app, cx| {
-                    app.settings.export_dir = txt;
-                    cx.notify();
-                });
+                this.status = None;
+                cx.notify();
             }
             TextInputEvent::Submitted => {
-                let _ = weak_for_export.update(cx, |app, _| {
-                    let _ = app.settings.save();
-                });
+                this.save_settings(cx);
             }
         })
         .detach();
 
-        let weak_for_chart = weak_app.clone();
         cx.subscribe(&chart_file_path, move |this, _, ev, cx| match ev {
             TextInputEvent::Changed(txt) => {
-                let txt = txt.clone();
                 this.settings.chart_file_path = txt.clone();
-                let _ = weak_for_chart.update(cx, |app, cx| {
-                    app.settings.chart_file_path = txt;
-                    cx.notify();
-                });
+                this.status = None;
+                cx.notify();
             }
             TextInputEvent::Submitted => {
-                let _ = weak_for_chart.update(cx, |app, _| {
-                    let _ = app.settings.save();
-                });
+                this.save_settings(cx);
             }
         })
         .detach();
 
-        cx.observe(&app_entity, |this, app, cx| {
-            let s = app.read(cx).settings.clone();
-            this.settings = s.clone();
-            this.inputs.export_dir.update(cx, |i, cx| {
-                if i.text() != s.export_dir {
-                    i.set_text_silent(s.export_dir.clone(), cx);
+        cx.subscribe(&auto_snapshot_mins, move |this, _, ev, cx| match ev {
+            TextInputEvent::Changed(txt) => {
+                let trimmed = txt.trim();
+                let parsed = if trimmed.is_empty() {
+                    Some(0u32)
+                } else {
+                    trimmed.parse::<u32>().ok()
+                };
+                if let Some(mins) = parsed {
+                    this.settings.auto_snapshot_interval_mins = mins;
+                    this.status = None;
+                    cx.notify();
                 }
-            });
-            this.inputs.chart_file_path.update(cx, |i, cx| {
-                if i.text() != s.chart_file_path {
-                    i.set_text_silent(s.chart_file_path.clone(), cx);
-                }
-            });
-            cx.notify();
+            }
+            TextInputEvent::Submitted => {
+                this.save_settings(cx);
+            }
         })
         .detach();
 
+        let saved_settings = initial_settings.clone();
         Self {
             app: weak_app,
             settings: initial_settings,
+            saved_settings,
             category: SettingsCategory::Appearance,
+            more_themes_open: false,
             capturing_shortcut: None,
             focus_handle,
             inputs: SettingsInputs {
                 export_dir,
                 chart_file_path,
+                auto_snapshot_mins,
             },
             status: None,
         }
     }
 
-    fn update_app_settings(
-        &mut self,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut StateForgeApp),
-    ) {
-        if let Ok(updated) = self.app.update(cx, |app, cx| {
-            f(app);
-            app.apply_and_save_settings();
-            let s = app.settings.clone();
-            cx.notify();
-            s
-        }) {
-            self.settings = updated;
-        }
+    fn edit_draft(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppSettings)) {
+        f(&mut self.settings);
+        self.status = None;
         cx.notify();
     }
 }
 
 impl SettingsActions for SettingsWindow {
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        self.capturing_shortcut = None;
+        let next = self.settings.clone();
+        if let Ok(saved) = self.app.update(cx, |app, cx| {
+            // Preserve live recent_files managed by the main app.
+            let recent_files = app.settings.recent_files.clone();
+            app.settings = next;
+            app.settings.recent_files = recent_files;
+            app.code_lang = match app.settings.default_code_lang {
+                DefaultCodeLang::C99 => CodeLang::C99,
+                DefaultCodeLang::Rust => CodeLang::Rust,
+            };
+            app.canvas.space_held = false;
+            app.canvas.space_panned = false;
+            if app.settings.autosave_enabled {
+                app.persist_session_now(false);
+            } else {
+                app.autosave_task = None;
+                app.autosave_dirty = false;
+            }
+            app.apply_and_save_settings();
+            app.sync_system_menus(cx);
+            let s = app.settings.clone();
+            cx.notify();
+            s
+        }) {
+            self.settings = saved.clone();
+            self.saved_settings = saved;
+            self.status = Some("Settings saved".to_string());
+        }
+        cx.notify();
+    }
+
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capturing_shortcut = None;
-        let _ = self.app.update(cx, |app, _| {
-            let _ = app.settings.save();
+        let _ = self.app.update(cx, |app, cx| {
+            theme::set_mode(app.settings.theme);
             app.settings_window = None;
+            cx.notify();
         });
         window.remove_window();
     }
@@ -3136,16 +3211,20 @@ impl SettingsActions for SettingsWindow {
     }
 
     fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| app.settings.theme = mode);
+        if matches!(mode, ThemeMode::System | ThemeMode::Dark | ThemeMode::Light) {
+            self.more_themes_open = false;
+        }
+        self.edit_draft(cx, |s| s.theme = mode);
+    }
+
+    fn toggle_more_themes(&mut self, cx: &mut Context<Self>) {
+        self.more_themes_open = !self.more_themes_open;
+        cx.notify();
     }
 
     fn set_keymap_preset(&mut self, preset: KeymapPreset, cx: &mut Context<Self>) {
         self.capturing_shortcut = None;
-        self.update_app_settings(cx, |app| {
-            app.settings.keymap = preset;
-            app.canvas.space_held = false;
-            app.canvas.space_panned = false;
-        });
+        self.edit_draft(cx, |s| s.keymap = preset);
     }
 
     fn start_capture_shortcut(
@@ -3161,8 +3240,8 @@ impl SettingsActions for SettingsWindow {
 
     fn seed_custom_keymap(&mut self, from: KeymapPreset, cx: &mut Context<Self>) {
         self.capturing_shortcut = None;
-        self.update_app_settings(cx, |app| {
-            app.settings.custom_keymap = match from {
+        self.edit_draft(cx, |s| {
+            s.custom_keymap = match from {
                 KeymapPreset::MathWorks => CustomKeymap::mathworks_preset(),
                 KeymapPreset::Default | KeymapPreset::Custom => CustomKeymap::default(),
             };
@@ -3170,121 +3249,92 @@ impl SettingsActions for SettingsWindow {
     }
 
     fn toggle_custom_space_pan(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.custom_keymap.space_pan = !app.settings.custom_keymap.space_pan;
-            app.canvas.space_held = false;
-            app.canvas.space_panned = false;
-        });
+        self.edit_draft(cx, |s| s.custom_keymap.space_pan = !s.custom_keymap.space_pan);
     }
 
     fn toggle_custom_right_drag_dup(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.custom_keymap.right_drag_duplicate =
-                !app.settings.custom_keymap.right_drag_duplicate;
+        self.edit_draft(cx, |s| {
+            s.custom_keymap.right_drag_duplicate = !s.custom_keymap.right_drag_duplicate;
         });
     }
 
     fn toggle_custom_esc_subchart(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.custom_keymap.esc_exits_subchart =
-                !app.settings.custom_keymap.esc_exits_subchart;
+        self.edit_draft(cx, |s| {
+            s.custom_keymap.esc_exits_subchart = !s.custom_keymap.esc_exits_subchart;
         });
     }
 
     fn toggle_show_grid(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| app.settings.show_grid = !app.settings.show_grid);
+        self.edit_draft(cx, |s| s.show_grid = !s.show_grid);
     }
 
     fn toggle_show_minimap(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.show_minimap = !app.settings.show_minimap;
-        });
+        self.edit_draft(cx, |s| s.show_minimap = !s.show_minimap);
     }
 
     fn set_grid_size(&mut self, size: f32, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| app.settings.grid_size = size);
+        self.edit_draft(cx, |s| s.grid_size = size);
     }
 
     fn toggle_snap_to_grid(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.snap_to_grid = !app.settings.snap_to_grid;
-        });
+        self.edit_draft(cx, |s| s.snap_to_grid = !s.snap_to_grid);
     }
 
     fn toggle_show_priorities(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.show_transition_priorities = !app.settings.show_transition_priorities;
+        self.edit_draft(cx, |s| {
+            s.show_transition_priorities = !s.show_transition_priorities;
         });
     }
 
     fn toggle_show_state_actions(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.show_state_actions = !app.settings.show_state_actions;
-        });
+        self.edit_draft(cx, |s| s.show_state_actions = !s.show_state_actions);
     }
 
     fn toggle_animate_active(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.animate_active_states = !app.settings.animate_active_states;
-        });
+        self.edit_draft(cx, |s| s.animate_active_states = !s.animate_active_states);
     }
 
     fn set_dt_sec(&mut self, dt: f64, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| app.settings.dt_sec = dt);
+        self.edit_draft(cx, |s| s.dt_sec = dt);
     }
 
     fn nudge_max_broadcasts(&mut self, delta: i32, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            let next = (app.settings.max_event_broadcasts as i32 + delta).clamp(1, 64) as usize;
-            app.settings.max_event_broadcasts = next;
+        self.edit_draft(cx, |s| {
+            s.max_event_broadcasts = (s.max_event_broadcasts as i32 + delta).clamp(1, 64) as usize;
         });
     }
 
     fn set_max_trace(&mut self, max: usize, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| app.settings.max_trace_entries = max);
+        self.edit_draft(cx, |s| s.max_trace_entries = max);
     }
 
     fn set_max_scope(&mut self, max: usize, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| app.settings.max_scope_samples = max);
+        self.edit_draft(cx, |s| s.max_scope_samples = max);
     }
 
     fn toggle_auto_reset(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.auto_reset_on_edit = !app.settings.auto_reset_on_edit;
-        });
+        self.edit_draft(cx, |s| s.auto_reset_on_edit = !s.auto_reset_on_edit);
     }
 
     fn toggle_autosave(&mut self, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.autosave_enabled = !app.settings.autosave_enabled;
-            if app.settings.autosave_enabled {
-                app.persist_session_now(false);
-            } else {
-                app.autosave_task = None;
-                app.autosave_dirty = false;
-            }
-        });
+        self.edit_draft(cx, |s| s.autosave_enabled = !s.autosave_enabled);
     }
 
     fn set_auto_snapshot_interval(&mut self, mins: u32, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.auto_snapshot_interval_mins = mins;
+        self.inputs.auto_snapshot_mins.update(cx, |i, cx| {
+            i.set_text_silent(mins.to_string(), cx);
         });
+        self.edit_draft(cx, |s| s.auto_snapshot_interval_mins = mins);
     }
 
     fn set_default_code_lang(&mut self, lang: DefaultCodeLang, cx: &mut Context<Self>) {
-        self.update_app_settings(cx, |app| {
-            app.settings.default_code_lang = lang;
-            app.code_lang = match lang {
-                DefaultCodeLang::C99 => CodeLang::C99,
-                DefaultCodeLang::Rust => CodeLang::Rust,
-            };
-        });
+        self.edit_draft(cx, |s| s.default_code_lang = lang);
     }
 
     fn reset_settings_defaults(&mut self, cx: &mut Context<Self>) {
         self.capturing_shortcut = None;
-        let def = AppSettings::default();
+        let mut def = AppSettings::default();
+        def.recent_files = self.saved_settings.recent_files.clone();
         self.settings = def.clone();
         self.inputs.export_dir.update(cx, |i, cx| {
             i.set_text_silent(def.export_dir.clone(), cx);
@@ -3292,10 +3342,11 @@ impl SettingsActions for SettingsWindow {
         self.inputs.chart_file_path.update(cx, |i, cx| {
             i.set_text_silent(def.chart_file_path.clone(), cx);
         });
-        self.status = Some("Reset to defaults".to_string());
-        self.update_app_settings(cx, move |app| {
-            app.settings = def;
+        self.inputs.auto_snapshot_mins.update(cx, |i, cx| {
+            i.set_text_silent(def.auto_snapshot_interval_mins.to_string(), cx);
         });
+        self.status = Some("Defaults loaded — click Save to apply".to_string());
+        cx.notify();
     }
 
     fn export_settings_json(&mut self, cx: &mut Context<Self>) {
@@ -3334,8 +3385,9 @@ impl SettingsActions for SettingsWindow {
                     let res = AppSettings::import_from(&path);
                     let _ = this.update(cx, |win, cx| {
                         match res {
-                            Ok(loaded) => {
+                            Ok(mut loaded) => {
                                 win.capturing_shortcut = None;
+                                loaded.recent_files = win.saved_settings.recent_files.clone();
                                 win.settings = loaded.clone();
                                 win.inputs.export_dir.update(cx, |i, cx| {
                                     i.set_text_silent(loaded.export_dir.clone(), cx);
@@ -3343,15 +3395,16 @@ impl SettingsActions for SettingsWindow {
                                 win.inputs.chart_file_path.update(cx, |i, cx| {
                                     i.set_text_silent(loaded.chart_file_path.clone(), cx);
                                 });
-                                let msg = format!("Imported {}", path.display());
-                                win.status = Some(msg.clone());
-                                let _ = win.app.update(cx, |app, cx| {
-                                    app.settings = loaded;
-                                    app.apply_and_save_settings();
-                                    app.sync_system_menus(cx);
-                                    app.status_banner = Some(msg);
-                                    cx.notify();
+                                win.inputs.auto_snapshot_mins.update(cx, |i, cx| {
+                                    i.set_text_silent(
+                                        loaded.auto_snapshot_interval_mins.to_string(),
+                                        cx,
+                                    );
                                 });
+                                win.status = Some(format!(
+                                    "Imported {} — click Save to apply",
+                                    path.display()
+                                ));
                             }
                             Err(e) => {
                                 win.status = Some(e);
@@ -3394,20 +3447,25 @@ impl Render for SettingsWindow {
                         && !ev.keystroke.modifiers.alt
                     {
                         this.capturing_shortcut = None;
-                        this.update_app_settings(cx, |app| {
-                            app.settings.custom_keymap.set(action, String::new());
+                        this.edit_draft(cx, |s| {
+                            s.custom_keymap.set(action, String::new());
                         });
                         cx.stop_propagation();
                         return;
                     }
                     if let Some(ks) = StateForgeApp::normalize_keystroke(ev) {
                         this.capturing_shortcut = None;
-                        this.update_app_settings(cx, |app| {
-                            app.settings.custom_keymap.set(action, ks);
+                        this.edit_draft(cx, |s| {
+                            s.custom_keymap.set(action, ks);
                         });
                         cx.stop_propagation();
                         return;
                     }
+                    return;
+                }
+                if ev.keystroke.modifiers.secondary() && ev.keystroke.key == "s" {
+                    this.save_settings(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 if ev.keystroke.key == "escape"
@@ -3418,12 +3476,110 @@ impl Render for SettingsWindow {
             }))
             .child(render_settings_window_content(
                 &settings,
+                self.settings != self.saved_settings,
+                self.more_themes_open,
                 self.category,
                 self.capturing_shortcut,
                 &self.inputs,
                 self.status.as_deref(),
                 cx,
             ))
+    }
+}
+
+impl OnboardingActions for StateForgeApp {
+    fn onboarding_set_step(&mut self, step: usize, cx: &mut Context<Self>) {
+        self.onboarding.step = step.min(ONBOARDING_TOTAL_STEPS - 1);
+        cx.notify();
+    }
+
+    fn onboarding_set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.onboarding.draft.theme = mode;
+        theme::set_mode(mode);
+        cx.notify();
+    }
+
+    fn onboarding_set_keymap(&mut self, preset: KeymapPreset, cx: &mut Context<Self>) {
+        self.onboarding.draft.keymap = preset;
+        cx.notify();
+    }
+
+    fn onboarding_toggle_snap(&mut self, cx: &mut Context<Self>) {
+        self.onboarding.draft.snap_to_grid = !self.onboarding.draft.snap_to_grid;
+        cx.notify();
+    }
+
+    fn onboarding_toggle_minimap(&mut self, cx: &mut Context<Self>) {
+        self.onboarding.draft.show_minimap = !self.onboarding.draft.show_minimap;
+        cx.notify();
+    }
+
+    fn onboarding_set_code_lang(&mut self, lang: DefaultCodeLang, cx: &mut Context<Self>) {
+        self.onboarding.draft.default_code_lang = lang;
+        cx.notify();
+    }
+
+    fn onboarding_toggle_autosave(&mut self, cx: &mut Context<Self>) {
+        self.onboarding.draft.autosave_enabled = !self.onboarding.draft.autosave_enabled;
+        cx.notify();
+    }
+
+    fn onboarding_set_snapshot_mins(&mut self, mins: u32, cx: &mut Context<Self>) {
+        self.onboarding.draft.auto_snapshot_interval_mins = mins;
+        cx.notify();
+    }
+
+    fn onboarding_set_start_choice(
+        &mut self,
+        choice: OnboardingStartChoice,
+        cx: &mut Context<Self>,
+    ) {
+        self.onboarding.start_choice = choice;
+        cx.notify();
+    }
+
+    fn onboarding_skip(&mut self, cx: &mut Context<Self>) {
+        self.onboarding.open = false;
+        theme::set_mode(self.settings.theme);
+        if !self.settings.onboarding_completed {
+            self.settings.onboarding_completed = true;
+            let _ = self.settings.save();
+        }
+        cx.notify();
+    }
+
+    fn onboarding_finish(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.onboarding.draft.clone();
+        next.recent_files = self.settings.recent_files.clone();
+        next.onboarding_completed = true;
+        let start_choice = self.onboarding.start_choice;
+        self.onboarding.open = false;
+
+        self.settings = next;
+        self.code_lang = match self.settings.default_code_lang {
+            DefaultCodeLang::C99 => CodeLang::C99,
+            DefaultCodeLang::Rust => CodeLang::Rust,
+        };
+        self.canvas.space_held = false;
+        self.canvas.space_panned = false;
+        if !self.settings.autosave_enabled {
+            self.autosave_task = None;
+            self.autosave_dirty = false;
+        }
+        self.apply_and_save_settings();
+
+        match start_choice {
+            OnboardingStartChoice::Blank => {
+                if self.settings.autosave_enabled {
+                    self.persist_session_now(false);
+                }
+                self.status_banner = Some("Setup complete — ready to build!".to_string());
+            }
+            OnboardingStartChoice::Example(idx) => {
+                self.load_preset(idx, cx);
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -4428,6 +4584,8 @@ impl StateForgeApp {
                     WindowMenuItem::Action("Toggle Left Palette", String::new(), 32),
                     WindowMenuItem::Action("Toggle Right Inspector", String::new(), 33),
                     WindowMenuItem::Action("Toggle Bottom Drawer", format!("{}+J", m), 26),
+                    WindowMenuItem::Separator,
+                    WindowMenuItem::Action("Welcome & Setup Guide...", String::new(), 36),
                 ],
             ),
         ]
@@ -4813,6 +4971,11 @@ impl StateForgeApp {
                                     }
                                     34 => this.save_manual_snapshot(cx),
                                     35 => this.open_version_history(cx),
+                                    36 => {
+                                        this.onboarding =
+                                            OnboardingState::open_with(&this.settings);
+                                        cx.notify();
+                                    }
                                     _ => {}
                                 }
                             }))
@@ -4877,7 +5040,11 @@ impl Render for StateForgeApp {
             window.focus(&fh);
         }
         theme::set_system_appearance(window.appearance());
-        theme::set_mode(self.settings.theme);
+        theme::set_mode(if self.onboarding.open {
+            self.onboarding.draft.theme
+        } else {
+            self.settings.theme
+        });
         let p = theme::palette();
         let err_count = self
             .diagnostics
@@ -4891,8 +5058,8 @@ impl Render for StateForgeApp {
             .count();
         let cov = self.sim.coverage_report(&self.chart);
 
-        // Top Bar: multi-chart document tabs
-        let mut doc_tab_bar = div().flex().items_center().gap_1().flex_wrap();
+        // Document tab bar (placed in its own strip below the menu bar)
+        let mut doc_tab_bar = div().flex().items_center().gap_1().flex_shrink_0();
         for idx in 0..self.docs.len() {
             let active = idx == self.active_doc_idx;
             let dirty = self.tab_is_dirty(idx);
@@ -5014,43 +5181,50 @@ impl Render for StateForgeApp {
             );
         }
 
+        let doc_tab_strip = div()
+            .id("sf-doc-tab-strip")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py(px(4.0))
+            .bg(theme::c(p.bg_app))
+            .border_b_1()
+            .border_color(theme::c(p.border_subtle))
+            .overflow_x_scroll()
+            .child(
+                div()
+                    .id("btn-new-chart")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py(px(4.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .bg(theme::hsla_alpha(p.accent_blue, 0.14))
+                    .border_1()
+                    .border_color(theme::c(p.accent_blue))
+                    .text_color(theme::c(p.accent_blue))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.new_blank_chart(cx);
+                    }))
+                    .child("+ New"),
+            )
+            .child(doc_tab_bar);
+
         let top_bar = div()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .min_h(px(46.0))
+            .min_h(px(40.0))
             .px_2()
             .py_1()
             .gap_2()
             .bg(theme::c(p.bg_panel))
             .border_b_1()
             .border_color(theme::c(p.border_subtle))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id("btn-new-chart")
-                            .px_2()
-                            .py(px(4.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .bg(theme::hsla_alpha(p.accent_blue, 0.14))
-                            .border_1()
-                            .border_color(theme::c(p.accent_blue))
-                            .text_color(theme::c(p.accent_blue))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.new_blank_chart(cx);
-                            }))
-                            .child("+ New"),
-                    )
-                    .child(doc_tab_bar),
-            )
             .child(tab_bar)
             .child(
                 div()
@@ -5991,6 +6165,142 @@ impl Render for StateForgeApp {
                 .child(list_col)
         });
 
+        let close_confirm_overlay_el = self.pending_close_tab.and_then(|slot_id| {
+            let idx = self.docs.iter().position(|s| s.id == slot_id)?;
+            let title = self.tab_title(idx);
+            Some(
+                div()
+                    .id("sf-close-confirm-backdrop")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme::hsla_alpha(0x000000, 0.45))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.pending_close_tab = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.pending_close_tab = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id("sf-close-confirm-modal")
+                            .w(px(400.0))
+                            .p_4()
+                            .rounded_lg()
+                            .bg(theme::c(p.bg_panel))
+                            .border_1()
+                            .border_color(theme::c(p.border_strong))
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(theme::c(p.accent_warning))
+                                            .child("⚠"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme::c(p.text_primary))
+                                            .child("Unsaved Changes"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::c(p.text_secondary))
+                                    .child(format!(
+                                        "\"{}\" has unsaved changes. Do you want to save before closing?",
+                                        title
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        div()
+                                            .id("btn-close-cancel")
+                                            .px_3()
+                                            .py(px(5.0))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .bg(theme::c(p.bg_elevated))
+                                            .border_1()
+                                            .border_color(theme::c(p.border_subtle))
+                                            .text_color(theme::c(p.text_primary))
+                                            .hover(|s| s.bg(theme::hsla_alpha(p.accent_blue, 0.12)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pending_close_tab = None;
+                                                cx.notify();
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-close-discard")
+                                            .px_3()
+                                            .py(px(5.0))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .bg(theme::hsla_alpha(p.accent_danger, 0.18))
+                                            .border_1()
+                                            .border_color(theme::c(p.accent_danger))
+                                            .text_color(theme::c(p.accent_danger))
+                                            .hover(|s| s.bg(theme::hsla_alpha(p.accent_danger, 0.30)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.force_close_tab_by_id(slot_id, cx);
+                                            }))
+                                            .child("Discard"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-close-save")
+                                            .px_3()
+                                            .py(px(5.0))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .bg(theme::c(p.accent_blue))
+                                            .text_color(theme::c(p.bg_app))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.save_and_close_tab(slot_id, cx);
+                                            }))
+                                            .child("Save & Close"),
+                                    ),
+                            ),
+                    ),
+            )
+        });
+
+        let onboarding_overlay_el = render_onboarding_overlay(&self.onboarding, p, cx);
+
         let left_pane = if self.left_pane_open {
             left_palette.into_any_element()
         } else {
@@ -6631,8 +6941,13 @@ impl Render for StateForgeApp {
                 this.drawer_open = !this.drawer_open;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &OpenOnboarding, _, cx| {
+                this.onboarding = OnboardingState::open_with(&this.settings);
+                cx.notify();
+            }))
             .children(window_menu_bar)
             .child(top_bar)
+            .child(doc_tab_strip)
             .child(
                 div()
                     .flex()
@@ -6652,6 +6967,8 @@ impl Render for StateForgeApp {
             )
             .children(find_overlay_el)
             .children(history_overlay_el)
+            .children(close_confirm_overlay_el)
+            .children(onboarding_overlay_el)
             .children(open_menu_overlay)
     }
 }
@@ -6854,6 +7171,29 @@ mod tests {
         assert!(file_items.iter().any(|item| matches!(
             item,
             WindowMenuItem::Action("Version History...", _, 35)
+        )));
+    }
+
+    #[test]
+    fn view_menus_include_welcome_setup_guide() {
+        let menus = build_app_menus(&[]);
+        let view_menu = menus
+            .iter()
+            .find(|m| m.name == "View")
+            .expect("View menu exists");
+        assert!(view_menu.items.iter().any(|item| matches!(
+            item,
+            MenuItem::Action { name, .. } if name.as_ref() == "Welcome & Setup Guide..."
+        )));
+
+        let defs = StateForgeApp::window_menu_defs();
+        let (_, view_items) = defs
+            .iter()
+            .find(|(name, _)| *name == "View")
+            .expect("View menu exists");
+        assert!(view_items.iter().any(|item| matches!(
+            item,
+            WindowMenuItem::Action("Welcome & Setup Guide...", _, 36)
         )));
     }
 }

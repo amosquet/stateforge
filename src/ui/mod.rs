@@ -2,6 +2,7 @@ pub mod canvas_view;
 pub mod codegen_view;
 pub mod harness_view;
 pub mod inspector;
+pub mod onboarding;
 pub mod scope;
 pub mod settings_modal;
 pub mod tables;

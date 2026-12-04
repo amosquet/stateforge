@@ -67,6 +67,43 @@ pub enum ThemeMode {
     System,
     Dark,
     Light,
+    TokyoNight,
+    CatppuccinMocha,
+    CatppuccinLatte,
+    Dracula,
+    Nord,
+    GruvboxDark,
+    SolarizedLight,
+}
+
+impl ThemeMode {
+    pub const ALL: &'static [ThemeMode] = &[
+        ThemeMode::System,
+        ThemeMode::Dark,
+        ThemeMode::Light,
+        ThemeMode::TokyoNight,
+        ThemeMode::CatppuccinMocha,
+        ThemeMode::CatppuccinLatte,
+        ThemeMode::Dracula,
+        ThemeMode::Nord,
+        ThemeMode::GruvboxDark,
+        ThemeMode::SolarizedLight,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+            ThemeMode::TokyoNight => "Tokyo Night",
+            ThemeMode::CatppuccinMocha => "Catppuccin Mocha",
+            ThemeMode::CatppuccinLatte => "Catppuccin Latte",
+            ThemeMode::Dracula => "Dracula",
+            ThemeMode::Nord => "Nord",
+            ThemeMode::GruvboxDark => "Gruvbox Dark",
+            ThemeMode::SolarizedLight => "Solarized Light",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -269,6 +306,8 @@ fn default_auto_snapshot_mins() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub onboarding_completed: bool,
     pub theme: ThemeMode,
     pub keymap: KeymapPreset,
     pub custom_keymap: CustomKeymap,
@@ -299,6 +338,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            onboarding_completed: false,
             theme: ThemeMode::System,
             keymap: KeymapPreset::Default,
             custom_keymap: CustomKeymap::default(),
